@@ -1,0 +1,15 @@
+# Rust build output
+/target/
+
+# Python tools
+__pycache__/
+*.py[cod]
+
+# Logs (e.g. PECHO_LOG output)
+*.log
+
+# macOS / editors
+.DS_Store
+*.swp
+.idea/
+.vscode/

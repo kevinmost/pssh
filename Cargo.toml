@@ -1,0 +1,20 @@
+[package]
+name = "pecho"
+version = "0.1.0"
+edition = "2021"
+description = "Predictive local echo for laggy interactive terminal sessions"
+repository = "https://github.com/kevinmost/pecho"
+publish = false
+
+[lib]
+name = "pecho"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pecho"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2"
+signal-hook = "0.3"
+vt100 = "0.18"
