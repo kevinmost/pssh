@@ -1,5 +1,5 @@
-use pecho::engine::{Config, Engine, PredictMode, UnderlineMode, WordStyle};
-use pecho::ground::GroundTracker;
+use pssh::engine::{Config, Engine, PredictMode, WordStyle};
+use pssh::ground::GroundTracker;
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -18,7 +18,6 @@ impl Harness {
             cols,
             Config {
                 predict: PredictMode::Always,
-                underline: UnderlineMode::Always,
                 word_style: WordStyle::Alnum,
             },
         )
@@ -455,7 +454,6 @@ fn t11_fuzz_echo_and_masked() {
 fn t12_adaptive_threshold() {
     let cfg = Config {
         predict: PredictMode::Adaptive,
-        underline: UnderlineMode::Always,
         word_style: WordStyle::Alnum,
     };
 
@@ -698,7 +696,6 @@ fn t20_word_style_space() {
         80,
         Config {
             predict: PredictMode::Always,
-            underline: UnderlineMode::Always,
             word_style: WordStyle::Space,
         },
     );

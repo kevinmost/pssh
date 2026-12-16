@@ -1,4 +1,4 @@
-use pecho::engine::{Config, Engine, PredictMode, UnderlineMode, WordStyle};
+use pssh::engine::{Config, Engine, PredictMode, WordStyle};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -147,15 +147,7 @@ fn parse_predict(s: &str) -> Result<PredictMode, String> {
         "adaptive" => Ok(PredictMode::Adaptive),
         "always" => Ok(PredictMode::Always),
         "never" => Ok(PredictMode::Never),
-        _ => Err(format!("invalid --predict value: {s}")),
-    }
-}
-
-fn parse_underline(s: &str) -> Result<UnderlineMode, String> {
-    match s {
-        "always" => Ok(UnderlineMode::Always),
-        "never" => Ok(UnderlineMode::Never),
-        _ => Err(format!("invalid --underline value: {s}")),
+        _ => Err(format!("pssh: invalid PSSH_PREDICT value: {s}")),
     }
 }
 
@@ -163,7 +155,7 @@ fn parse_word_style(s: &str) -> Result<WordStyle, String> {
     match s {
         "alnum" => Ok(WordStyle::Alnum),
         "space" => Ok(WordStyle::Space),
-        _ => Err(format!("invalid --word-style value: {s}")),
+        _ => Err(format!("pssh: invalid PSSH_WORD_STYLE value: {s}")),
     }
 }
 
@@ -173,78 +165,32 @@ struct Cli {
     cmd: Vec<String>,
 }
 
-fn parse_cli() -> Result<Cli, (i32, String)> {
-    let mut predict = match env::var("PECHO_PREDICT") {
+fn parse_env_and_args() -> Result<Cli, (i32, String)> {
+    let predict = match env::var("PSSH_PREDICT") {
         Ok(v) if !v.is_empty() => parse_predict(&v).map_err(|e| (2, e))?,
         _ => PredictMode::Adaptive,
     };
-    let mut underline = match env::var("PECHO_UNDERLINE") {
-        Ok(v) if !v.is_empty() => parse_underline(&v).map_err(|e| (2, e))?,
-        _ => UnderlineMode::Always,
-    };
-    let mut word_style = match env::var("PECHO_WORD_STYLE") {
+    let word_style = match env::var("PSSH_WORD_STYLE") {
         Ok(v) if !v.is_empty() => parse_word_style(&v).map_err(|e| (2, e))?,
         _ => WordStyle::Alnum,
     };
-    let mut log_path = env::var("PECHO_LOG").ok().filter(|v| !v.is_empty());
+    let log_path = env::var("PSSH_LOG").ok().filter(|v| !v.is_empty());
 
-    let args: Vec<String> = env::args().skip(1).collect();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
-            i += 1;
-            break;
-        }
-        if a == "--help" || a == "-h" {
-            return Err((
-                0,
-                "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--word-style alnum|space] [--log PATH] [--] <cmd> [args...]".to_string(),
-            ));
-        }
-        if let Some(v) = a.strip_prefix("--predict=") {
-            predict = parse_predict(v).map_err(|e| (2, e))?;
-        } else if a == "--predict" {
-            i += 1;
-            let v = args.get(i).ok_or((2, "missing value for --predict".to_string()))?;
-            predict = parse_predict(v).map_err(|e| (2, e))?;
-        } else if let Some(v) = a.strip_prefix("--underline=") {
-            underline = parse_underline(v).map_err(|e| (2, e))?;
-        } else if a == "--underline" {
-            i += 1;
-            let v = args.get(i).ok_or((2, "missing value for --underline".to_string()))?;
-            underline = parse_underline(v).map_err(|e| (2, e))?;
-        } else if let Some(v) = a.strip_prefix("--word-style=") {
-            word_style = parse_word_style(v).map_err(|e| (2, e))?;
-        } else if a == "--word-style" {
-            i += 1;
-            let v = args.get(i).ok_or((2, "missing value for --word-style".to_string()))?;
-            word_style = parse_word_style(v).map_err(|e| (2, e))?;
-        } else if let Some(v) = a.strip_prefix("--log=") {
-            log_path = Some(v.to_string());
-        } else if a == "--log" {
-            i += 1;
-            let v = args.get(i).ok_or((2, "missing value for --log".to_string()))?;
-            log_path = Some(v.to_string());
-        } else if a.starts_with('-') {
-            return Err((2, format!("unknown flag: {a}")));
-        } else {
-            break;
-        }
-        i += 1;
-    }
-
-    let cmd = args[i..].to_vec();
+    let mut cmd: Vec<String> = match env::var("PSSH_SSH") {
+        Ok(v) => v
+            .split_ascii_whitespace()
+            .map(ToString::to_string)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
     if cmd.is_empty() {
-        return Err((
-            2,
-            "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--word-style alnum|space] [--log PATH] [--] <cmd> [args...]".to_string(),
-        ));
+        cmd.push("ssh".to_string());
     }
+    cmd.extend(env::args().skip(1));
+
     Ok(Cli {
         cfg: Config {
             predict,
-            underline,
             word_style,
         },
         log_path,
@@ -270,7 +216,7 @@ fn flush_logs(log_file: &mut Option<File>, engine: &mut Engine) {
 }
 
 fn main() {
-    let cli = match parse_cli() {
+    let cli = match parse_env_and_args() {
         Ok(c) => c,
         Err((code, msg)) => {
             eprintln!("{msg}");
@@ -282,7 +228,7 @@ fn main() {
     let stdout_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
     if !stdin_tty || !stdout_tty {
         let err = Command::new(&cli.cmd[0]).args(&cli.cmd[1..]).exec();
-        eprintln!("pecho: exec {}: {err}", cli.cmd[0]);
+        eprintln!("pssh: exec {}: {err}", cli.cmd[0]);
         std::process::exit(127);
     }
 
@@ -300,7 +246,7 @@ fn main() {
     let termios_guard = match TermiosGuard::enter_raw(libc::STDIN_FILENO) {
         Ok(g) => g,
         Err(e) => {
-            eprintln!("pecho: tcgetattr/tcsetattr: {e}");
+            eprintln!("pssh: tcgetattr/tcsetattr: {e}");
             std::process::exit(1);
         }
     };
@@ -329,7 +275,7 @@ fn main() {
     } != 0
     {
         drop(termios_guard);
-        eprintln!("pecho: openpty: {}", std::io::Error::last_os_error());
+        eprintln!("pssh: openpty: {}", std::io::Error::last_os_error());
         std::process::exit(1);
     }
 
@@ -363,7 +309,7 @@ fn main() {
                 libc::close(master_fd);
             }
             drop(termios_guard);
-            eprintln!("pecho: spawn {}: {e}", cli.cmd[0]);
+            eprintln!("pssh: spawn {}: {e}", cli.cmd[0]);
             std::process::exit(127);
         }
     };

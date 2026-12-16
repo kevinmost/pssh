@@ -1,17 +1,16 @@
 [package]
-name = "pecho"
+name = "pssh"
 version = "0.1.0"
 edition = "2021"
-description = "Predictive local echo for laggy interactive terminal sessions"
-repository = "https://github.com/kevinmost/pecho"
+description = "ssh with predictive local echo for laggy links"
 publish = false
 
 [lib]
-name = "pecho"
+name = "pssh"
 path = "src/lib.rs"
 
 [[bin]]
-name = "pecho"
+name = "pssh"
 path = "src/main.rs"
 
 [dependencies]

@@ -5,7 +5,7 @@
 __pycache__/
 *.py[cod]
 
-# Logs (e.g. PECHO_LOG output)
+# Logs (e.g. PSSH_LOG output)
 *.log
 
 # macOS / editors

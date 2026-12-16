@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end PTY tests for pecho."""
+"""End-to-end PTY tests for pssh."""
 import fcntl
 import os
 import pty
@@ -7,26 +7,29 @@ import select
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PECHO = os.path.join(ROOT, "target", "debug", "pecho")
+PSSH = os.path.join(ROOT, "target", "debug", "pssh")
 LAGECHO = os.path.join(ROOT, "tools", "lagecho.py")
 
 
-def run_in_pty(args, interact_fn):
+def run_in_pty(args, interact_fn, env_extra=None):
     master, slave = pty.openpty()
     fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
     env = os.environ.copy()
     env["TERM"] = "xterm-256color"
+    if env_extra:
+        env.update(env_extra)
 
     def preexec():
         os.setsid()
         fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
     proc = subprocess.Popen(
-        [PECHO] + args,
+        [PSSH] + args,
         stdin=slave,
         stdout=slave,
         stderr=slave,
@@ -51,7 +54,6 @@ def run_in_pty(args, interact_fn):
                 if not chunk:
                     break
                 buf.extend(chunk)
-                # Reply to CPR query if seen
                 if b"\x1b[6n" in buf:
                     buf = buf.replace(b"\x1b[6n", b"")
                     os.write(master, b"\x1b[1;1R")
@@ -71,7 +73,7 @@ def run_in_pty(args, interact_fn):
 
 
 def t1():
-    rc = run_in_pty(["--", "sh", "-c", "exit 7"], lambda m, r: r(0.5))
+    rc = run_in_pty(["-c", "exit 7"], lambda m, r: r(0.5), {"PSSH_SSH": "sh"})
     assert rc == 7, f"expected 7, got {rc}"
 
 
@@ -81,7 +83,11 @@ def t2():
     def fn(m, r):
         captured.extend(r(1.0))
 
-    rc = run_in_pty(["--predict", "never", "--", "printf", "hello\\n"], fn)
+    rc = run_in_pty(
+        ["hello\\n"],
+        fn,
+        {"PSSH_SSH": "printf", "PSSH_PREDICT": "never"},
+    )
     assert rc == 0, f"rc={rc}"
     assert b"hello" in captured, f"output={bytes(captured)!r}"
 
@@ -92,17 +98,17 @@ def t3():
         assert b"$ " in boot, f"no prompt: {boot!r}"
         os.write(m, b"h")
         time.sleep(0.8)
-        r(0.2)  # drain 'h' echo
+        r(0.2)
         os.write(m, b"e")
-        # Real echo is delayed by 400ms; collect for 200ms and verify predicted 'e' + underline
         out = r(0.2)
         assert b"e" in out and b"\x1b[4m" in out, f"expected underlined prediction in {out!r}"
         os.write(m, b"\x04")
         r(1.0)
 
     rc = run_in_pty(
-        ["--predict", "always", "--underline", "always", "--", "python3", LAGECHO, "400"],
+        [],
         fn,
+        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400"},
     )
     assert rc == 0, f"rc={rc}"
 
@@ -122,8 +128,9 @@ def t4():
         seen.extend(r(1.0))
 
     rc = run_in_pty(
-        ["--predict", "always", "--underline", "always", "--", "python3", LAGECHO, "400", "--noecho"],
+        [],
         fn,
+        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400 --noecho"},
     )
     assert rc == 0, f"rc={rc}"
     after_prompt = bytes(seen).split(b"Password: ", 1)[1]
@@ -132,10 +139,13 @@ def t4():
 
 
 def t5():
+    env = os.environ.copy()
+    env["PSSH_SSH"] = "cat"
     p = subprocess.run(
-        [PECHO, "--", "cat"],
+        [PSSH],
         input=b"hi\n",
         capture_output=True,
+        env=env,
         timeout=5,
     )
     assert p.returncode == 0, f"rc={p.returncode}"
@@ -143,20 +153,19 @@ def t5():
 
 
 def t6():
-    import tempfile
-
     with tempfile.NamedTemporaryFile() as errf:
         master, slave = pty.openpty()
         fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
         env = os.environ.copy()
         env["TERM"] = "xterm-256color"
+        env["PSSH_SSH"] = "sh"
 
         def preexec():
             os.setsid()
             fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
         proc = subprocess.Popen(
-            [PECHO, "--", "sh", "-c", "echo out; echo err >&2"],
+            [PSSH, "-c", "echo out; echo err >&2"],
             stdin=slave,
             stdout=slave,
             stderr=errf.fileno(),
@@ -207,10 +216,35 @@ def t7():
         r(1.0)
 
     rc = run_in_pty(
-        ["--predict", "always", "--", "python3", LAGECHO, "400"],
+        [],
         fn,
+        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400"},
     )
     assert rc == 0, f"rc={rc}"
+
+
+def t8():
+    env = os.environ.copy()
+    env["PSSH_PREDICT"] = "bogus"
+    env["PSSH_SSH"] = "true"
+    p = subprocess.run([PSSH], capture_output=True, env=env, timeout=5)
+    assert p.returncode == 2, f"rc={p.returncode}"
+    assert b"invalid PSSH_PREDICT" in p.stderr, f"stderr={p.stderr!r}"
+
+
+def t9():
+    captured = bytearray()
+
+    def fn(m, r):
+        captured.extend(r(1.0))
+
+    rc = run_in_pty(
+        ["--predict", "-t", "host"],
+        fn,
+        {"PSSH_SSH": "echo"},
+    )
+    assert rc == 0, f"rc={rc}"
+    assert b"--predict -t host" in captured, f"output={bytes(captured)!r}"
 
 
 def main():
@@ -222,6 +256,8 @@ def main():
         ("T5", t5),
         ("T6", t6),
         ("T7", t7),
+        ("T8", t8),
+        ("T9", t9),
     ]
     failed = 0
     for name, fn in tests:

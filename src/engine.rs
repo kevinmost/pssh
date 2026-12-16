@@ -12,12 +12,6 @@ pub enum PredictMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UnderlineMode {
-    Always,
-    Never,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WordStyle {
     Alnum,
     Space,
@@ -26,7 +20,6 @@ pub enum WordStyle {
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub predict: PredictMode,
-    pub underline: UnderlineMode,
     pub word_style: WordStyle,
 }
 
@@ -34,7 +27,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             predict: PredictMode::Adaptive,
-            underline: UnderlineMode::Always,
             word_style: WordStyle::Alnum,
         }
     }
@@ -107,7 +99,6 @@ pub struct Engine {
     suspect: bool,
     srtt_ms: Option<f64>,
     show: bool,
-    flag: bool,
     reset_at: Option<Instant>,
     cfg: Config,
     pub stats: Stats,
@@ -166,7 +157,6 @@ impl Engine {
         let r = NonZeroU16::new(rows.max(1)).unwrap();
         let c = NonZeroU16::new(cols.max(1)).unwrap();
         let show = matches!(cfg.predict, PredictMode::Always);
-        let flag = matches!(cfg.underline, UnderlineMode::Always);
         Self {
             mirror: vt100::Parser::new(r, c, 0),
             ground: GroundTracker::new(),
@@ -181,7 +171,6 @@ impl Engine {
             suspect: false,
             srtt_ms: None,
             show,
-            flag,
             reset_at: None,
             cfg,
             stats: Stats::default(),
@@ -473,9 +462,7 @@ impl Engine {
             match sim.model[col as usize] {
                 PCell::Typed(ch) => {
                     out.extend_from_slice(attrs.as_bytes());
-                    if self.flag {
-                        out.extend_from_slice(b"\x1b[4m");
-                    }
+                    out.extend_from_slice(b"\x1b[4m");
                     out.push(ch);
                 }
                 PCell::Orig(src) => {
@@ -700,7 +687,6 @@ impl Engine {
             PredictMode::Never => false,
             PredictMode::Adaptive => matches!(self.srtt_ms, Some(s) if s >= 16.0),
         };
-        self.flag = matches!(self.cfg.underline, UnderlineMode::Always);
     }
 
     fn expire_duration(&self) -> Duration {
