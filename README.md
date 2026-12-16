@@ -14,6 +14,16 @@ Examples:
 - `pssh -t "$DEVBOX" "zmx attach a"`
 - `./tools/demo.sh 200` (local laggy `zsh` demo via a temporary `pssh.toml`)
 
+## Using it as `ssh`
+
+To have `ssh` run `pssh` in your interactive shell, define a function in your zsh or bash startup file:
+
+```sh
+function ssh { pssh "$@"; }
+```
+
+Use a function rather than an alias: the shell then completes it as plain `ssh` (hosts and options) with no extra setup, whereas zsh expands an alias before completing and `pssh` has no completion of its own. `command ssh` runs the real `ssh`. Scripts and other programs such as `git`, `scp` and `rsync` are unaffected, because they never see shell functions.
+
 ## Configuration
 
 `pssh` has no flags of its own. All configuration is via an optional TOML file at `$XDG_CONFIG_HOME/pssh/pssh.toml` (or `~/.config/pssh/pssh.toml` when `XDG_CONFIG_HOME` is unset or empty). If the file does not exist, defaults are used.
