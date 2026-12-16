@@ -338,6 +338,55 @@ def t14():
         assert "summary predicted=" in content, f"expected summary in log: {content!r}"
 
 
+def t15():
+    with tempfile.TemporaryDirectory() as tmp:
+        bindir = os.path.join(tmp, "bin")
+        os.makedirs(bindir)
+        _write_stub(bindir, "stub-s", '#!/bin/sh\necho "PLAIN: $*"\n')
+        _write_stub(bindir, "stub-k", '#!/bin/sh\necho "KITTY: $*"\n')
+        log_path = os.path.join(tmp, "p.log")
+        cfg = f'ssh = "stub-s"\nkitty_ssh = "stub-k"\nlog = "{log_path}"\n'
+        env_extra = {
+            "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+            "KITTY_WINDOW_ID": "42",
+        }
+
+        cap_a = bytearray()
+        rc_a = run_in_pty(
+            ["host", "zmx list"],
+            lambda m, r: cap_a.extend(r(1.0)),
+            config_toml=cfg,
+            env_extra=env_extra,
+        )
+        assert rc_a == 0, f"rc_a={rc_a}"
+        assert b"PLAIN: host zmx list" in cap_a, f"cap_a={bytes(cap_a)!r}"
+        assert b"KITTY:" not in cap_a, f"cap_a={bytes(cap_a)!r}"
+        assert not os.path.exists(log_path), "PTY loop ran for remote command without -t"
+
+        cap_b = bytearray()
+        rc_b = run_in_pty(
+            ["-T", "host"],
+            lambda m, r: cap_b.extend(r(1.0)),
+            config_toml=cfg,
+            env_extra=env_extra,
+        )
+        assert rc_b == 0, f"rc_b={rc_b}"
+        assert b"PLAIN: -T host" in cap_b, f"cap_b={bytes(cap_b)!r}"
+        assert b"KITTY:" not in cap_b, f"cap_b={bytes(cap_b)!r}"
+        assert not os.path.exists(log_path), "PTY loop ran for -T"
+
+        cap_c = bytearray()
+        rc_c = run_in_pty(
+            ["-t", "host", "zmx attach a"],
+            lambda m, r: cap_c.extend(r(1.0)),
+            config_toml=cfg,
+            env_extra=env_extra,
+        )
+        assert rc_c == 0, f"rc_c={rc_c}"
+        assert b"KITTY: -t host zmx attach a" in cap_c, f"cap_c={bytes(cap_c)!r}"
+        assert os.path.exists(log_path), "PTY loop did not run for -t"
+
+
 def main():
     tests = [
         ("T1", t1),
@@ -354,6 +403,7 @@ def main():
         ("T12", t12),
         ("T13", t13),
         ("T14", t14),
+        ("T15", t15),
     ]
     failed = 0
     for name, fn in tests:

@@ -1,4 +1,4 @@
-use pssh::config::{config_path, load, parse, Settings};
+use pssh::config::{config_path, is_interactive_ssh, load, parse, Settings};
 use pssh::engine::{PredictMode, WordStyle};
 use std::path::PathBuf;
 
@@ -41,9 +41,15 @@ kitty_ssh = ["kitten", "ssh"]
 
     let kitty = parse(toml, None, true).unwrap();
     assert_eq!(kitty.ssh, vec!["kitten", "ssh"]);
+    assert_eq!(kitty.passthrough_ssh, vec!["plain-ssh"]);
 
     let kitty_default_only = parse(r#"kitty_ssh = "kitten ssh""#, None, false).unwrap();
     assert_eq!(kitty_default_only.ssh, vec!["ssh"]);
+    assert_eq!(kitty_default_only.passthrough_ssh, vec!["ssh"]);
+
+    let kitty_default_in = parse(r#"kitty_ssh = "kitten ssh""#, None, true).unwrap();
+    assert_eq!(kitty_default_in.ssh, vec!["kitten", "ssh"]);
+    assert_eq!(kitty_default_in.passthrough_ssh, vec!["ssh"]);
 }
 
 #[test]
@@ -109,4 +115,50 @@ fn config_path_resolution() {
 fn load_missing_file_returns_defaults() {
     let missing = PathBuf::from("/tmp/definitely-missing-pssh-config-12345/pssh.toml");
     assert_eq!(load(&missing, Some("/Users/u"), false).unwrap(), Settings::default());
+}
+
+fn svec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+#[test]
+fn interactive_ssh_detection() {
+    for args in [
+        &[][..],
+        &["host"],
+        &["-p", "2222", "user@host"],
+        &["-p2222", "host"],
+        &["-t", "host", "zmx attach a"],
+        &["-vt", "host", "zsh"],
+        &["-o", "RequestTTY=yes", "host", "cmd"],
+        &["-oRequestTTY=force", "host", "cmd"],
+        &["--", "host"],
+        &["--predict", "-t", "host"],
+        &["-c", "exit 7"],
+    ] {
+        assert!(is_interactive_ssh(&svec(args)), "expected interactive: {args:?}");
+    }
+
+    for args in [
+        &["host", "zmx list"][..],
+        &["host", "ls", "-t"],
+        &["-T", "host"],
+        &["-vT", "host"],
+        &["-N", "-L", "8080:localhost:80", "host"],
+        &["-O", "check", "host"],
+        &["-vOcheck", "host"],
+        &["-G", "host"],
+        &["-V"],
+        &["-f", "host", "sleep", "10"],
+        &["-s", "host", "sftp"],
+        &["-Q", "cipher"],
+        &["-W", "host:22", "jump"],
+        &["-o", "RequestTTY=no", "host"],
+        &["--", "host", "uname"],
+    ] {
+        assert!(
+            !is_interactive_ssh(&svec(args)),
+            "expected non-interactive: {args:?}"
+        );
+    }
 }

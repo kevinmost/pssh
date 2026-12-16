@@ -148,6 +148,8 @@ struct Cli {
     cfg: Config,
     log_path: Option<PathBuf>,
     cmd: Vec<String>,
+    passthrough_cmd: Vec<String>,
+    interactive: bool,
 }
 
 fn load_cli() -> Result<Cli, (i32, String)> {
@@ -162,8 +164,14 @@ fn load_cli() -> Result<Cli, (i32, String)> {
         None => config::Settings::default(),
     };
 
+    let ssh_args: Vec<String> = env::args().skip(1).collect();
+    let interactive = config::is_interactive_ssh(&ssh_args);
+
     let mut cmd = settings.ssh;
-    cmd.extend(env::args().skip(1));
+    cmd.extend(ssh_args.iter().cloned());
+
+    let mut passthrough_cmd = settings.passthrough_ssh;
+    passthrough_cmd.extend(ssh_args);
 
     Ok(Cli {
         cfg: Config {
@@ -172,6 +180,8 @@ fn load_cli() -> Result<Cli, (i32, String)> {
         },
         log_path: settings.log,
         cmd,
+        passthrough_cmd,
+        interactive,
     })
 }
 
@@ -203,9 +213,11 @@ fn main() {
 
     let stdin_tty = unsafe { libc::isatty(libc::STDIN_FILENO) } == 1;
     let stdout_tty = unsafe { libc::isatty(libc::STDOUT_FILENO) } == 1;
-    if !stdin_tty || !stdout_tty {
-        let err = Command::new(&cli.cmd[0]).args(&cli.cmd[1..]).exec();
-        eprintln!("pssh: exec {}: {err}", cli.cmd[0]);
+    if !stdin_tty || !stdout_tty || !cli.interactive {
+        let err = Command::new(&cli.passthrough_cmd[0])
+            .args(&cli.passthrough_cmd[1..])
+            .exec();
+        eprintln!("pssh: exec {}: {err}", cli.passthrough_cmd[0]);
         std::process::exit(127);
     }
 

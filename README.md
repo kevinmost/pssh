@@ -42,7 +42,7 @@ Example `~/.config/pssh/pssh.toml`:
 kitty_ssh = "kitten ssh"
 ```
 
-If stdin or stdout is not a TTY, `pssh` `exec`s the underlying `ssh` command directly. If stderr is redirected (not a TTY), the child inherits stderr directly so `2>file` works.
+If stdin or stdout is not a TTY, or the `ssh` arguments describe a non-interactive invocation (a remote command without `-t`, or flags like `-T`, `-N`, `-O`, `-G`, `-V`, `-f`, `-s`, `-Q`, `-W`, or `-o RequestTTY=no`), `pssh` skips the PTY/prediction loop and `exec`s the plain `ssh` command directly (bypassing `kitty_ssh`). If stderr is redirected (not a TTY), the child inherits stderr directly so `2>file` works.
 
 ## Known Limitations
 

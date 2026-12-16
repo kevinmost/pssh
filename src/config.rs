@@ -10,6 +10,7 @@ pub struct Settings {
     pub word_style: WordStyle,
     pub log: Option<PathBuf>,
     pub ssh: Vec<String>,
+    pub passthrough_ssh: Vec<String>,
 }
 
 impl Default for Settings {
@@ -19,6 +20,7 @@ impl Default for Settings {
             word_style: WordStyle::Alnum,
             log: None,
             ssh: vec!["ssh".to_string()],
+            passthrough_ssh: vec!["ssh".to_string()],
         }
     }
 }
@@ -127,6 +129,9 @@ pub fn parse(text: &str, home: Option<&str>, in_kitty: bool) -> Result<Settings,
         }
     }
 
+    if let Some(cmd) = &ssh_cmd {
+        settings.passthrough_ssh = cmd.clone();
+    }
     if in_kitty {
         if let Some(cmd) = kitty_ssh_cmd.or(ssh_cmd) {
             settings.ssh = cmd;
@@ -146,4 +151,91 @@ pub fn load(path: &Path, home: Option<&str>, in_kitty: bool) -> Result<Settings,
         Err(e) => return Err(format!("pssh: {}: {e}", path.display())),
     };
     parse(&text, home, in_kitty).map_err(|e| format!("pssh: {}: {e}", path.display()))
+}
+
+/// Returns `false` when `args` clearly describe a non-interactive `ssh` invocation
+/// (e.g. a remote command without `-t`, or flags like `-T`, `-N`, `-O`, `-G`, `-V`,
+/// `-f`, `-s`, `-Q`, `-W`), so `pssh` can `exec` plain `ssh` directly.
+pub fn is_interactive_ssh(args: &[String]) -> bool {
+    const ARG_OPTS: &[u8] = b"BbcDEeFIiJLlmOoPpQRSWw";
+    const NON_INTERACTIVE_OPTS: &[u8] = b"NGVfsOQW";
+
+    let mut tty_override: Option<bool> = None;
+    let mut saw_destination = false;
+    let mut has_remote_cmd = false;
+    let mut i = 0;
+
+    let parse_o = |opt: &str, tty_override: &mut Option<bool>| {
+        let trimmed = opt.trim();
+        let mut parts = trimmed.splitn(2, |c: char| c == '=' || c.is_ascii_whitespace());
+        let key = parts.next().unwrap_or("");
+        let val = parts.next().unwrap_or("").trim();
+        if key.eq_ignore_ascii_case("requesttty") {
+            if val.eq_ignore_ascii_case("yes") || val.eq_ignore_ascii_case("force") {
+                *tty_override = Some(true);
+            } else if val.eq_ignore_ascii_case("no") || val.eq_ignore_ascii_case("none") {
+                *tty_override = Some(false);
+            } else if val.eq_ignore_ascii_case("auto") {
+                *tty_override = None;
+            }
+        }
+    };
+
+    while i < args.len() {
+        let arg = &args[i];
+        if saw_destination {
+            has_remote_cmd = true;
+            break;
+        }
+        if arg == "--" {
+            if i + 2 < args.len() {
+                has_remote_cmd = true;
+            }
+            break;
+        }
+        if arg.starts_with("--") {
+            // Not a standard OpenSSH option; ignore without consuming next arg.
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-') && arg.len() > 1 {
+            let bytes = arg.as_bytes();
+            let mut j = 1;
+            while j < bytes.len() {
+                let ch = bytes[j];
+                if NON_INTERACTIVE_OPTS.contains(&ch) {
+                    return false;
+                }
+                if ch == b't' {
+                    tty_override = Some(true);
+                } else if ch == b'T' {
+                    tty_override = Some(false);
+                }
+                if ARG_OPTS.contains(&ch) {
+                    let opt_val = if j + 1 < bytes.len() {
+                        &arg[j + 1..]
+                    } else if i + 1 < args.len() {
+                        i += 1;
+                        args[i].as_str()
+                    } else {
+                        ""
+                    };
+                    if ch == b'o' {
+                        parse_o(opt_val, &mut tty_override);
+                    }
+                    break;
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        saw_destination = true;
+        i += 1;
+    }
+
+    match tty_override {
+        Some(b) => b,
+        None => !has_remote_cmd,
+    }
 }
