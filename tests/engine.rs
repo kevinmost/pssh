@@ -622,7 +622,7 @@ fn t16_kill_word_at_end() {
     let cases: &[(&[u8], &str, usize)] = &[
         (b"echo foo bar   ", "$ echo foo", 6),
         (b"git commit --amend", "$ git commit --", 5),
-        (b"cd ~/code/pecho/", "$ cd ~/code/", 6),
+        (b"cd ~/code/pssh/", "$ cd ~/code/", 5),
         (b"echo foo_bar", "$ echo foo_", 3),
     ];
     for &(text, expected, n) in cases {
