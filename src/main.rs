@@ -1,9 +1,11 @@
-use pssh::engine::{Config, Engine, PredictMode, WordStyle};
+use pssh::config;
+use pssh::engine::{Config, Engine};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
 use std::os::fd::RawFd;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -142,58 +144,33 @@ fn find_cpr(buf: &[u8]) -> Option<(usize, usize, u16, u16)> {
     None
 }
 
-fn parse_predict(s: &str) -> Result<PredictMode, String> {
-    match s {
-        "adaptive" => Ok(PredictMode::Adaptive),
-        "always" => Ok(PredictMode::Always),
-        "never" => Ok(PredictMode::Never),
-        _ => Err(format!("pssh: invalid PSSH_PREDICT value: {s}")),
-    }
-}
-
-fn parse_word_style(s: &str) -> Result<WordStyle, String> {
-    match s {
-        "alnum" => Ok(WordStyle::Alnum),
-        "space" => Ok(WordStyle::Space),
-        _ => Err(format!("pssh: invalid PSSH_WORD_STYLE value: {s}")),
-    }
-}
-
 struct Cli {
     cfg: Config,
-    log_path: Option<String>,
+    log_path: Option<PathBuf>,
     cmd: Vec<String>,
 }
 
-fn parse_env_and_args() -> Result<Cli, (i32, String)> {
-    let predict = match env::var("PSSH_PREDICT") {
-        Ok(v) if !v.is_empty() => parse_predict(&v).map_err(|e| (2, e))?,
-        _ => PredictMode::Adaptive,
-    };
-    let word_style = match env::var("PSSH_WORD_STYLE") {
-        Ok(v) if !v.is_empty() => parse_word_style(&v).map_err(|e| (2, e))?,
-        _ => WordStyle::Alnum,
-    };
-    let log_path = env::var("PSSH_LOG").ok().filter(|v| !v.is_empty());
+fn load_cli() -> Result<Cli, (i32, String)> {
+    let xdg = env::var("XDG_CONFIG_HOME").ok();
+    let home = env::var("HOME").ok();
+    let in_kitty = env::var("KITTY_WINDOW_ID")
+        .map(|v| !v.is_empty())
+        .unwrap_or(false);
 
-    let mut cmd: Vec<String> = match env::var("PSSH_SSH") {
-        Ok(v) => v
-            .split_ascii_whitespace()
-            .map(ToString::to_string)
-            .collect(),
-        Err(_) => Vec::new(),
+    let settings = match config::config_path(xdg.as_deref(), home.as_deref()) {
+        Some(path) => config::load(&path, home.as_deref(), in_kitty).map_err(|e| (2, e))?,
+        None => config::Settings::default(),
     };
-    if cmd.is_empty() {
-        cmd.push("ssh".to_string());
-    }
+
+    let mut cmd = settings.ssh;
     cmd.extend(env::args().skip(1));
 
     Ok(Cli {
         cfg: Config {
-            predict,
-            word_style,
+            predict: settings.predict,
+            word_style: settings.word_style,
         },
-        log_path,
+        log_path: settings.log,
         cmd,
     })
 }
@@ -216,7 +193,7 @@ fn flush_logs(log_file: &mut Option<File>, engine: &mut Engine) {
 }
 
 fn main() {
-    let cli = match parse_env_and_args() {
+    let cli = match load_cli() {
         Ok(c) => c,
         Err((code, msg)) => {
             eprintln!("{msg}");

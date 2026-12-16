@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end PTY tests for pssh."""
+import contextlib
 import fcntl
 import os
 import pty
 import select
+import stat
 import struct
 import subprocess
 import sys
@@ -16,64 +18,82 @@ PSSH = os.path.join(ROOT, "target", "debug", "pssh")
 LAGECHO = os.path.join(ROOT, "tools", "lagecho.py")
 
 
-def run_in_pty(args, interact_fn, env_extra=None):
-    master, slave = pty.openpty()
-    fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-    env = os.environ.copy()
-    env["TERM"] = "xterm-256color"
-    if env_extra:
-        env.update(env_extra)
+@contextlib.contextmanager
+def make_config_env(config_toml=None, env_extra=None):
+    with tempfile.TemporaryDirectory() as tmpdir:
+        if config_toml is not None:
+            cfg_dir = os.path.join(tmpdir, "pssh")
+            os.makedirs(cfg_dir, exist_ok=True)
+            with open(os.path.join(cfg_dir, "pssh.toml"), "w", encoding="utf-8") as f:
+                f.write(config_toml)
+        env = os.environ.copy()
+        env.pop("KITTY_WINDOW_ID", None)
+        env["XDG_CONFIG_HOME"] = tmpdir
+        env["TERM"] = "xterm-256color"
+        if env_extra:
+            for k, v in env_extra.items():
+                if v is None:
+                    env.pop(k, None)
+                else:
+                    env[k] = v
+        yield tmpdir, env
 
-    def preexec():
-        os.setsid()
-        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    proc = subprocess.Popen(
-        [PSSH] + args,
-        stdin=slave,
-        stdout=slave,
-        stderr=slave,
-        env=env,
-        cwd=ROOT,
-        preexec_fn=preexec,
-        close_fds=True,
-    )
-    os.close(slave)
+def run_in_pty(args, interact_fn, config_toml=None, env_extra=None):
+    with make_config_env(config_toml, env_extra) as (_, env):
+        master, slave = pty.openpty()
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
-    def read_for(secs, stop_on=None):
-        buf = bytearray()
-        end = time.monotonic() + secs
-        while time.monotonic() < end:
-            rem = max(0.0, end - time.monotonic())
-            r, _, _ = select.select([master], [], [], min(0.02, rem))
-            if r:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if b"\x1b[6n" in buf:
-                    buf = buf.replace(b"\x1b[6n", b"")
-                    os.write(master, b"\x1b[1;1R")
-                if stop_on and stop_on in buf:
-                    break
-        return bytes(buf)
+        def preexec():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-    try:
-        interact_fn(master, read_for)
-        rc = proc.wait(timeout=5)
-    finally:
+        proc = subprocess.Popen(
+            [PSSH] + args,
+            stdin=slave,
+            stdout=slave,
+            stderr=slave,
+            env=env,
+            cwd=ROOT,
+            preexec_fn=preexec,
+            close_fds=True,
+        )
+        os.close(slave)
+
+        def read_for(secs, stop_on=None):
+            buf = bytearray()
+            end = time.monotonic() + secs
+            while time.monotonic() < end:
+                rem = max(0.0, end - time.monotonic())
+                r, _, _ = select.select([master], [], [], min(0.02, rem))
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\x1b[6n" in buf:
+                        buf = buf.replace(b"\x1b[6n", b"")
+                        os.write(master, b"\x1b[1;1R")
+                    if stop_on and stop_on in buf:
+                        break
+            return bytes(buf)
+
         try:
-            os.close(master)
-        except OSError:
-            pass
-    return rc
+            interact_fn(master, read_for)
+            rc = proc.wait(timeout=5)
+        finally:
+            try:
+                os.close(master)
+            except OSError:
+                pass
+        return rc
 
 
 def t1():
-    rc = run_in_pty(["-c", "exit 7"], lambda m, r: r(0.5), {"PSSH_SSH": "sh"})
+    rc = run_in_pty(["-c", "exit 7"], lambda m, r: r(0.5), config_toml='ssh = "sh"\n')
     assert rc == 7, f"expected 7, got {rc}"
 
 
@@ -86,7 +106,7 @@ def t2():
     rc = run_in_pty(
         ["hello\\n"],
         fn,
-        {"PSSH_SSH": "printf", "PSSH_PREDICT": "never"},
+        config_toml='ssh = "printf"\npredict = "never"\n',
     )
     assert rc == 0, f"rc={rc}"
     assert b"hello" in captured, f"output={bytes(captured)!r}"
@@ -108,7 +128,7 @@ def t3():
     rc = run_in_pty(
         [],
         fn,
-        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400"},
+        config_toml=f'predict = "always"\nssh = "python3 {LAGECHO} 400"\n',
     )
     assert rc == 0, f"rc={rc}"
 
@@ -130,7 +150,7 @@ def t4():
     rc = run_in_pty(
         [],
         fn,
-        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400 --noecho"},
+        config_toml=f'predict = "always"\nssh = "python3 {LAGECHO} 400 --noecho"\n',
     )
     assert rc == 0, f"rc={rc}"
     after_prompt = bytes(seen).split(b"Password: ", 1)[1]
@@ -139,66 +159,63 @@ def t4():
 
 
 def t5():
-    env = os.environ.copy()
-    env["PSSH_SSH"] = "cat"
-    p = subprocess.run(
-        [PSSH],
-        input=b"hi\n",
-        capture_output=True,
-        env=env,
-        timeout=5,
-    )
-    assert p.returncode == 0, f"rc={p.returncode}"
-    assert p.stdout == b"hi\n", f"stdout={p.stdout!r}"
+    with make_config_env('ssh = "cat"\n') as (_, env):
+        p = subprocess.run(
+            [PSSH],
+            input=b"hi\n",
+            capture_output=True,
+            env=env,
+            timeout=5,
+        )
+        assert p.returncode == 0, f"rc={p.returncode}"
+        assert p.stdout == b"hi\n", f"stdout={p.stdout!r}"
 
 
 def t6():
-    with tempfile.NamedTemporaryFile() as errf:
-        master, slave = pty.openpty()
-        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
-        env = os.environ.copy()
-        env["TERM"] = "xterm-256color"
-        env["PSSH_SSH"] = "sh"
+    with make_config_env('ssh = "sh"\n') as (_, env):
+        with tempfile.NamedTemporaryFile() as errf:
+            master, slave = pty.openpty()
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 80, 0, 0))
 
-        def preexec():
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+            def preexec():
+                os.setsid()
+                fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
-        proc = subprocess.Popen(
-            [PSSH, "-c", "echo out; echo err >&2"],
-            stdin=slave,
-            stdout=slave,
-            stderr=errf.fileno(),
-            env=env,
-            cwd=ROOT,
-            preexec_fn=preexec,
-            close_fds=True,
-        )
-        os.close(slave)
+            proc = subprocess.Popen(
+                [PSSH, "-c", "echo out; echo err >&2"],
+                stdin=slave,
+                stdout=slave,
+                stderr=errf.fileno(),
+                env=env,
+                cwd=ROOT,
+                preexec_fn=preexec,
+                close_fds=True,
+            )
+            os.close(slave)
 
-        buf = bytearray()
-        end = time.monotonic() + 1.0
-        while time.monotonic() < end:
-            r, _, _ = select.select([master], [], [], 0.02)
-            if r:
-                try:
-                    chunk = os.read(master, 4096)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                buf.extend(chunk)
-                if b"\x1b[6n" in buf:
-                    buf = buf.replace(b"\x1b[6n", b"")
-                    os.write(master, b"\x1b[1;1R")
-        rc = proc.wait(timeout=5)
-        os.close(master)
+            buf = bytearray()
+            end = time.monotonic() + 1.0
+            while time.monotonic() < end:
+                r, _, _ = select.select([master], [], [], 0.02)
+                if r:
+                    try:
+                        chunk = os.read(master, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                    if b"\x1b[6n" in buf:
+                        buf = buf.replace(b"\x1b[6n", b"")
+                        os.write(master, b"\x1b[1;1R")
+            rc = proc.wait(timeout=5)
+            os.close(master)
 
-        errf.seek(0)
-        err_content = errf.read()
-        assert rc == 0, f"rc={rc}"
-        assert b"err" in err_content, f"stderr file={err_content!r}"
-        assert b"out" in buf and b"err" not in buf, f"pty={bytes(buf)!r}"
+            errf.seek(0)
+            err_content = errf.read()
+            assert rc == 0, f"rc={rc}"
+            assert b"err" in err_content, f"stderr file={err_content!r}"
+            assert b"out" in buf and b"err" not in buf, f"pty={bytes(buf)!r}"
 
 
 def t7():
@@ -218,18 +235,16 @@ def t7():
     rc = run_in_pty(
         [],
         fn,
-        {"PSSH_PREDICT": "always", "PSSH_SSH": f"python3 {LAGECHO} 400"},
+        config_toml=f'predict = "always"\nssh = "python3 {LAGECHO} 400"\n',
     )
     assert rc == 0, f"rc={rc}"
 
 
 def t8():
-    env = os.environ.copy()
-    env["PSSH_PREDICT"] = "bogus"
-    env["PSSH_SSH"] = "true"
-    p = subprocess.run([PSSH], capture_output=True, env=env, timeout=5)
-    assert p.returncode == 2, f"rc={p.returncode}"
-    assert b"invalid PSSH_PREDICT" in p.stderr, f"stderr={p.stderr!r}"
+    with make_config_env('predict = "bogus"\nssh = "true"\n') as (_, env):
+        p = subprocess.run([PSSH], capture_output=True, env=env, timeout=5)
+        assert p.returncode == 2, f"rc={p.returncode}"
+        assert b"invalid `predict`" in p.stderr, f"stderr={p.stderr!r}"
 
 
 def t9():
@@ -241,10 +256,86 @@ def t9():
     rc = run_in_pty(
         ["--predict", "-t", "host"],
         fn,
-        {"PSSH_SSH": "echo"},
+        config_toml='ssh = "echo"\n',
     )
     assert rc == 0, f"rc={rc}"
     assert b"--predict -t host" in captured, f"output={bytes(captured)!r}"
+
+
+def t10():
+    with make_config_env('colour = "red"\n') as (_, env):
+        p = subprocess.run([PSSH], capture_output=True, env=env, timeout=5)
+        assert p.returncode == 2, f"rc={p.returncode}"
+        assert b"unknown key `colour`" in p.stderr, f"stderr={p.stderr!r}"
+
+
+def _write_stub(dirpath, name, body):
+    path = os.path.join(dirpath, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(body)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+def t11():
+    with tempfile.TemporaryDirectory() as bindir:
+        _write_stub(bindir, "ssh", '#!/bin/sh\necho "DEFAULT_SSH: $*"\n')
+        captured = bytearray()
+        rc = run_in_pty(
+            ["-t", "myhost"],
+            lambda m, r: captured.extend(r(1.0)),
+            config_toml=None,
+            env_extra={"PATH": f"{bindir}:{os.environ.get('PATH', '')}"},
+        )
+        assert rc == 0, f"rc={rc}"
+        assert b"DEFAULT_SSH: -t myhost" in captured, f"output={bytes(captured)!r}"
+
+
+def t12():
+    with tempfile.TemporaryDirectory() as bindir:
+        _write_stub(bindir, "stub-s", '#!/bin/sh\necho "PLAIN: $*"\n')
+        _write_stub(bindir, "stub-k", '#!/bin/sh\necho "KITTY: $*"\n')
+        cfg = 'ssh = "stub-s"\nkitty_ssh = "stub-k"\n'
+        path = f"{bindir}:{os.environ.get('PATH', '')}"
+
+        cap1 = bytearray()
+        rc1 = run_in_pty(
+            ["host1"],
+            lambda m, r: cap1.extend(r(1.0)),
+            config_toml=cfg,
+            env_extra={"PATH": path},
+        )
+        assert rc1 == 0, f"rc1={rc1}"
+        assert b"PLAIN: host1" in cap1, f"cap1={bytes(cap1)!r}"
+
+        cap2 = bytearray()
+        rc2 = run_in_pty(
+            ["host2"],
+            lambda m, r: cap2.extend(r(1.0)),
+            config_toml=cfg,
+            env_extra={"PATH": path, "KITTY_WINDOW_ID": "42"},
+        )
+        assert rc2 == 0, f"rc2={rc2}"
+        assert b"KITTY: host2" in cap2, f"cap2={bytes(cap2)!r}"
+
+
+def t13():
+    rc = run_in_pty([], lambda m, r: r(0.5), config_toml='ssh = ["sh", "-c", "exit 7"]\n')
+    assert rc == 7, f"expected 7, got {rc}"
+
+
+def t14():
+    with tempfile.TemporaryDirectory() as logdir:
+        log_path = os.path.join(logdir, "p.log")
+        rc = run_in_pty(
+            ["-c", "echo hi"],
+            lambda m, r: r(0.5),
+            config_toml=f'ssh = "sh"\nlog = "{log_path}"\n',
+        )
+        assert rc == 0, f"rc={rc}"
+        assert os.path.exists(log_path), "log file not created"
+        with open(log_path, "r", encoding="utf-8") as f:
+            content = f.read()
+        assert "summary predicted=" in content, f"expected summary in log: {content!r}"
 
 
 def main():
@@ -258,6 +349,11 @@ def main():
         ("T7", t7),
         ("T8", t8),
         ("T9", t9),
+        ("T10", t10),
+        ("T11", t11),
+        ("T12", t12),
+        ("T13", t13),
+        ("T14", t14),
     ]
     failed = 0
     for name, fn in tests:

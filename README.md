@@ -12,18 +12,25 @@ pssh [ssh arguments...]
 
 Examples:
 - `pssh -t "$DEVBOX" "zmx attach a"`
-- `PSSH_PREDICT=always PSSH_SSH="python3 tools/lag.py 200 -- zsh" pssh`
+- `./tools/demo.sh 200` (local laggy `zsh` demo via a temporary `pssh.toml`)
 
-## Environment Variables
+## Configuration
 
-`pssh` has no flags of its own. All configuration is via environment variables:
+`pssh` has no flags of its own. All configuration is via an optional TOML file at `$XDG_CONFIG_HOME/pssh/pssh.toml` (or `~/.config/pssh/pssh.toml` when `XDG_CONFIG_HOME` is unset or empty). If the file does not exist, defaults are used.
 
-| Variable | Values | Default | Description |
+| Key | Type / Values | Default | Description |
 |---|---|---|---|
-| `PSSH_PREDICT` | `adaptive` \| `always` \| `never` | `adaptive` | Show underlined predictions when SRTT ≥ 16 ms; real echo below 16 ms |
-| `PSSH_WORD_STYLE` | `alnum` \| `space` | `alnum` | Word-deletion boundary for `Ctrl+W` / `Alt+Backspace` (`alnum` matches zsh's bash word style; `space` matches bash's `Ctrl+W`) |
-| `PSSH_LOG` | file path | unset | Append timestamped debug events and a summary on exit |
-| `PSSH_SSH` | command string | `ssh` | Command to run instead of `ssh`, split on whitespace (e.g. `kitten ssh`) |
+| `predict` | `"adaptive"` \| `"always"` \| `"never"` | `"adaptive"` | Show underlined predictions when SRTT ≥ 16 ms; real echo below 16 ms |
+| `word_style` | `"alnum"` \| `"space"` | `"alnum"` | Word-deletion boundary for `Ctrl+W` / `Alt+Backspace` (`alnum` matches zsh's bash word style; `space` matches bash's `Ctrl+W`) |
+| `log` | string path | unset | Append timestamped debug events and a summary on exit (leading `~/` expands to `$HOME`) |
+| `ssh` | string or array of strings | `["ssh"]` | Command to run instead of `ssh` (strings are split on ASCII whitespace) |
+| `kitty_ssh` | string or array of strings | unset | Command to run instead of `ssh` when `KITTY_WINDOW_ID` is set and non-empty |
+
+Example `~/.config/pssh/pssh.toml`:
+
+```toml
+kitty_ssh = "kitten ssh"
+```
 
 If stdin or stdout is not a TTY, `pssh` `exec`s the underlying `ssh` command directly. If stderr is redirected (not a TTY), the child inherits stderr directly so `2>file` works.
 
