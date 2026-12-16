@@ -24,6 +24,7 @@ def main():
         prompt = b"Password: " if noecho else b"$ "
         os.write(1, prompt)
         queue = []  # list of (due_time, bytes_to_send)
+        line = bytearray()
         while True:
             timeout = 0.01
             if queue:
@@ -40,10 +41,25 @@ def main():
                     if noecho:
                         continue
                     if b == 0x7F:
-                        queue.append((now + delay, b"\x08 \x08"))
+                        if line:
+                            line.pop()
+                            queue.append((now + delay, b"\x08 \x08"))
+                    elif b == 0x17:
+                        if line:
+                            q = len(line)
+                            while q > 0 and not chr(line[q - 1]).isalnum():
+                                q -= 1
+                            while q > 0 and chr(line[q - 1]).isalnum():
+                                q -= 1
+                            n = len(line) - q
+                            if n > 0:
+                                del line[q:]
+                                queue.append((now + delay, b"\x08 \x08" * n))
                     elif b == ord("\r") or b == ord("\n"):
+                        line.clear()
                         queue.append((now + delay, b"\r\n$ "))
                     elif 0x20 <= b <= 0x7E:
+                        line.append(b)
                         queue.append((now + delay, bytes([b])))
             while queue and queue[0][0] <= time.monotonic():
                 _, out = queue.pop(0)

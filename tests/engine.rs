@@ -1,4 +1,4 @@
-use pecho::engine::{Config, Engine, PredictMode, UnderlineMode};
+use pecho::engine::{Config, Engine, PredictMode, UnderlineMode, WordStyle};
 use pecho::ground::GroundTracker;
 use std::collections::VecDeque;
 use std::num::NonZeroU16;
@@ -19,6 +19,7 @@ impl Harness {
             Config {
                 predict: PredictMode::Always,
                 underline: UnderlineMode::Always,
+                word_style: WordStyle::Alnum,
             },
         )
     }
@@ -455,6 +456,7 @@ fn t12_adaptive_threshold() {
     let cfg = Config {
         predict: PredictMode::Adaptive,
         underline: UnderlineMode::Always,
+        word_style: WordStyle::Alnum,
     };
 
     // Below threshold (10 ms): no prediction shown
@@ -480,4 +482,419 @@ fn t12_adaptive_threshold() {
         "expected underline escape in {out:?}"
     );
     assert_eq!(h.real.screen().cell(0, 3).unwrap().contents(), "b");
+}
+
+fn type_confirmed(h: &mut Harness, text: &[u8]) {
+    for &b in text {
+        h.input(&[b]);
+        h.advance(20);
+        h.server(&[b]);
+    }
+}
+
+fn row_text(screen: &vt100::Screen, row: u16) -> String {
+    let cols = screen.size().1.get();
+    let mut s = String::new();
+    for col in 0..cols {
+        if let Some(c) = screen.cell(row, col) {
+            if c.has_contents() && !c.contents().is_empty() {
+                s.push_str(c.contents());
+            } else {
+                s.push(' ');
+            }
+        }
+    }
+    s.trim_end_matches(' ').to_string()
+}
+
+#[test]
+fn t13_left_right() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo one two");
+
+    let out = h.input(b"\x1b[D");
+    assert!(!out.is_empty());
+    assert_eq!(h.real.screen().cursor_position(), (0, 13));
+    assert_eq!(h.reference.screen().cursor_position(), (0, 14));
+    h.advance(20);
+    h.server(b"\x08");
+    h.assert_converged();
+    assert!(!h.engine.has_pending());
+
+    let out = h.input(b"\x1b[C");
+    assert!(!out.is_empty());
+    assert_eq!(h.real.screen().cursor_position(), (0, 14));
+    h.advance(20);
+    h.server(b"\x1b[C");
+    h.assert_converged();
+
+    // ESC O D behaves like ESC [ D
+    let out = h.input(b"\x1bOD");
+    assert!(!out.is_empty());
+    assert_eq!(h.real.screen().cursor_position(), (0, 13));
+    h.advance(20);
+    h.server(b"\x08");
+    h.assert_converged();
+
+    let out = h.input(b"\x1b[C");
+    assert!(!out.is_empty());
+    assert_eq!(h.real.screen().cursor_position(), (0, 14));
+    h.advance(20);
+    h.server(b"\x1b[C");
+    h.assert_converged();
+
+    // Right at end -> empty output
+    let out = h.input(b"\x1b[C");
+    assert!(out.is_empty());
+    h.advance(20);
+    h.server(b"");
+    h.assert_converged();
+}
+
+#[test]
+fn t14_left_stops_at_prompt() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"ab");
+
+    for _ in 0..2 {
+        let out = h.input(b"\x1b[D");
+        assert!(!out.is_empty());
+        h.advance(20);
+        h.server(b"\x08");
+    }
+    let out = h.input(b"\x1b[D");
+    assert!(out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$ ab");
+    assert_eq!(h.real.screen().cursor_position(), (0, 2));
+}
+
+#[test]
+fn t15_insert_mid_line() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo one two");
+
+    for _ in 0..3 {
+        h.input(b"\x1b[D");
+        h.advance(20);
+        h.server(b"\x08");
+    }
+    let out = h.input(b"X");
+    assert!(!out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$ echo one Xtwo");
+    assert_eq!(h.real.screen().cursor_position(), (0, 12));
+
+    h.advance(20);
+    h.server(b"Xtwo\x08\x08\x08");
+    h.assert_converged();
+    assert!(!h.engine.has_pending());
+}
+
+fn kill_echo(n: usize) -> Vec<u8> {
+    let mut v = Vec::with_capacity(n * 3);
+    v.extend(std::iter::repeat_n(b'\x08', n));
+    v.extend(std::iter::repeat_n(b' ', n));
+    v.extend(std::iter::repeat_n(b'\x08', n));
+    v
+}
+
+#[test]
+fn t16_kill_word_at_end() {
+    // Successive kills on echo foo/bar-baz
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo foo/bar-baz");
+    for (expected_text, n) in [
+        ("$ echo foo/bar-", 3usize),
+        ("$ echo foo/", 4usize),
+        ("$ echo", 4usize), // trailing space trimmed by row_text; cursor checks exact col
+    ] {
+        let out = h.input(b"\x17");
+        assert!(!out.is_empty());
+        assert_eq!(row_text(h.real.screen(), 0), expected_text);
+        h.advance(20);
+        h.server(&kill_echo(n));
+        h.assert_converged();
+    }
+    assert_eq!(h.real.screen().cursor_position(), (0, 7));
+
+    // Other cases from table
+    let cases: &[(&[u8], &str, usize)] = &[
+        (b"echo foo bar   ", "$ echo foo", 6),
+        (b"git commit --amend", "$ git commit --", 5),
+        (b"cd ~/code/pecho/", "$ cd ~/code/", 6),
+        (b"echo foo_bar", "$ echo foo_", 3),
+    ];
+    for &(text, expected, n) in cases {
+        let mut h = Harness::new(24, 80);
+        h.server(b"$ ");
+        type_confirmed(&mut h, text);
+        let out = h.input(b"\x17");
+        assert!(!out.is_empty(), "empty out for {text:?}");
+        assert_eq!(row_text(h.real.screen(), 0), expected);
+        h.advance(20);
+        h.server(&kill_echo(n));
+        h.assert_converged();
+    }
+}
+
+#[test]
+fn t17_kill_word_mid_line() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo one two");
+    for _ in 0..3 {
+        h.input(b"\x1b[D");
+        h.advance(20);
+        h.server(b"\x08");
+    }
+    let out = h.input(b"\x17");
+    assert!(!out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$ echo two");
+    assert_eq!(h.real.screen().cursor_position(), (0, 7));
+
+    h.advance(20);
+    h.server(b"\x08\x08\x08\x08two    \x08\x08\x08\x08\x08\x08\x08");
+    h.assert_converged();
+}
+
+#[test]
+fn t18_alt_backspace() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo foo/bar-baz");
+    let out = h.input(b"\x1b\x7f");
+    assert!(!out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$ echo foo/bar-");
+    h.advance(20);
+    h.server(&kill_echo(3));
+    h.assert_converged();
+}
+
+#[test]
+fn t19_kill_word_stops_at_prompt() {
+    let mut h = Harness::new(24, 80);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"x");
+
+    let out = h.input(b"\x17");
+    assert!(!out.is_empty());
+    h.advance(20);
+    h.server(&kill_echo(1));
+    h.assert_converged();
+
+    let out = h.input(b"\x17");
+    assert!(out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$");
+    assert_eq!(h.real.screen().cursor_position(), (0, 2));
+}
+
+#[test]
+fn t20_word_style_space() {
+    let mut h = Harness::with_cfg(
+        24,
+        80,
+        Config {
+            predict: PredictMode::Always,
+            underline: UnderlineMode::Always,
+            word_style: WordStyle::Space,
+        },
+    );
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"echo foo/bar-baz");
+    let out = h.input(b"\x17");
+    assert!(!out.is_empty());
+    assert_eq!(row_text(h.real.screen(), 0), "$ echo");
+    assert_eq!(h.real.screen().cursor_position(), (0, 7));
+    h.advance(20);
+    h.server(&kill_echo(11));
+    h.assert_converged();
+}
+
+struct ModelEditor {
+    buf: Vec<u8>,
+    cur: usize,
+}
+
+impl ModelEditor {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            cur: 0,
+        }
+    }
+
+    fn apply(&mut self, key_bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match key_bytes {
+            b"\x7f" => {
+                if self.cur > 0 {
+                    let tail = self.buf[self.cur..].to_vec();
+                    self.buf.remove(self.cur - 1);
+                    self.cur -= 1;
+                    out.push(0x08);
+                    out.extend_from_slice(&tail);
+                    out.push(b' ');
+                    out.extend(std::iter::repeat_n(0x08u8, tail.len() + 1));
+                }
+            }
+            b"\x1b[D" => {
+                if self.cur > 0 {
+                    self.cur -= 1;
+                    out.push(0x08);
+                }
+            }
+            b"\x1b[C" => {
+                if self.cur < self.buf.len() {
+                    self.cur += 1;
+                    out.extend_from_slice(b"\x1b[C");
+                }
+            }
+            b"\x17" => {
+                if self.cur > 0 {
+                    let mut q = self.cur;
+                    while q > 0 && !(self.buf[q - 1] as char).is_alphanumeric() {
+                        q -= 1;
+                    }
+                    while q > 0 && (self.buf[q - 1] as char).is_alphanumeric() {
+                        q -= 1;
+                    }
+                    let n = self.cur - q;
+                    if n > 0 {
+                        let tail = self.buf[self.cur..].to_vec();
+                        self.buf.drain(q..self.cur);
+                        self.cur = q;
+                        out.extend(std::iter::repeat_n(0x08u8, n));
+                        out.extend_from_slice(&tail);
+                        out.extend(std::iter::repeat_n(b' ', n));
+                        out.extend(std::iter::repeat_n(0x08u8, tail.len() + n));
+                    }
+                }
+            }
+            b"\r" => {
+                self.buf.clear();
+                self.cur = 0;
+                out.extend_from_slice(b"\r\n$ ");
+            }
+            [b] if (0x20..=0x7e).contains(b) => {
+                let tail = self.buf[self.cur..].to_vec();
+                self.buf.insert(self.cur, *b);
+                self.cur += 1;
+                out.push(*b);
+                out.extend_from_slice(&tail);
+                out.extend(std::iter::repeat_n(0x08u8, tail.len()));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    fn expected_row(&self) -> String {
+        let mut s = String::from("$ ");
+        s.push_str(&String::from_utf8_lossy(&self.buf));
+        s.trim_end_matches(' ').to_string()
+    }
+}
+
+#[test]
+fn t21_accuracy_property_no_lag() {
+    for seed in 1u64..=220 {
+        let mut rng = XorShift64(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+        let mut h = Harness::new(24, 80);
+        h.server(b"$ ");
+        let mut m = ModelEditor::new();
+        let mut key_seq: Vec<Vec<u8>> = Vec::new();
+
+        for step in 0..130 {
+            h.advance(20);
+            let k: Vec<u8> = match rng.next() % 10 {
+                0..=3 if m.buf.len() < 40 => {
+                    let pool = b"abcdef01/-_ ";
+                    vec![pool[(rng.next() as usize) % pool.len()]]
+                }
+                4..=5 => b"\x7f".to_vec(),
+                6..=7 => b"\x1b[D".to_vec(),
+                8 => b"\x1b[C".to_vec(),
+                _ => b"\x17".to_vec(),
+            };
+            key_seq.push(k.clone());
+            let out = h.input(&k);
+            let echo = m.apply(&k);
+            if !out.is_empty() {
+                let r = h.real.screen().cursor_position().0;
+                assert_eq!(
+                    row_text(h.real.screen(), r),
+                    m.expected_row(),
+                    "seed={seed} step={step} row mismatch after {k:?}"
+                );
+                assert_eq!(
+                    h.real.screen().cursor_position().1 as usize,
+                    2 + m.cur,
+                    "seed={seed} step={step} cursor mismatch after {k:?}"
+                );
+            }
+            h.advance(20);
+            h.server(&echo);
+            h.assert_converged();
+        }
+    }
+}
+
+#[test]
+fn t22_fuzz_line_editor_with_lag_and_splits() {
+    for seed in 1u64..=220 {
+        let mut rng = XorShift64(seed.wrapping_mul(0xBF58476D1CE4E5B9) | 1);
+        let mut h = Harness::new(24, 80);
+        h.server(b"$ ");
+        let mut m = ModelEditor::new();
+        let mut srv_queue: VecDeque<u8> = VecDeque::new();
+
+        for _ in 0..150 {
+            h.advance(10 + (rng.next() % 40));
+            let action = rng.next() % 10;
+            if action < 5 {
+                let k: Vec<u8> = match rng.next() % 11 {
+                    0..=3 if m.buf.len() < 40 => {
+                        let pool = b"abcdef01/-_ ";
+                        vec![pool[(rng.next() as usize) % pool.len()]]
+                    }
+                    4..=5 => b"\x7f".to_vec(),
+                    6 => b"\x1b[D".to_vec(),
+                    7 => b"\x1b[C".to_vec(),
+                    8 => b"\x17".to_vec(),
+                    9 => b"\x1b\x7f".to_vec(),
+                    _ => b"\r".to_vec(),
+                };
+                h.input(&k);
+                let echo = m.apply(&k);
+                srv_queue.extend(echo);
+            } else if action < 9 && !srv_queue.is_empty() {
+                let n = 1 + (rng.next() as usize % srv_queue.len().min(7));
+                let mut chunk = Vec::with_capacity(n);
+                for _ in 0..n {
+                    if let Some(b) = srv_queue.pop_front() {
+                        chunk.push(b);
+                    }
+                }
+                h.server(&chunk);
+            } else {
+                h.tick();
+            }
+        }
+
+        while !srv_queue.is_empty() {
+            let mut chunk = Vec::new();
+            while let Some(b) = srv_queue.pop_front() {
+                chunk.push(b);
+            }
+            h.advance(50);
+            h.server(&chunk);
+        }
+        h.advance(5000);
+        h.tick();
+        h.finish();
+        h.assert_converged();
+    }
 }

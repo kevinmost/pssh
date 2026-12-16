@@ -1,4 +1,4 @@
-use pecho::engine::{Config, Engine, PredictMode, UnderlineMode};
+use pecho::engine::{Config, Engine, PredictMode, UnderlineMode, WordStyle};
 use std::env;
 use std::fs::{File, OpenOptions};
 use std::io::Write;
@@ -159,6 +159,14 @@ fn parse_underline(s: &str) -> Result<UnderlineMode, String> {
     }
 }
 
+fn parse_word_style(s: &str) -> Result<WordStyle, String> {
+    match s {
+        "alnum" => Ok(WordStyle::Alnum),
+        "space" => Ok(WordStyle::Space),
+        _ => Err(format!("invalid --word-style value: {s}")),
+    }
+}
+
 struct Cli {
     cfg: Config,
     log_path: Option<String>,
@@ -174,6 +182,10 @@ fn parse_cli() -> Result<Cli, (i32, String)> {
         Ok(v) if !v.is_empty() => parse_underline(&v).map_err(|e| (2, e))?,
         _ => UnderlineMode::Always,
     };
+    let mut word_style = match env::var("PECHO_WORD_STYLE") {
+        Ok(v) if !v.is_empty() => parse_word_style(&v).map_err(|e| (2, e))?,
+        _ => WordStyle::Alnum,
+    };
     let mut log_path = env::var("PECHO_LOG").ok().filter(|v| !v.is_empty());
 
     let args: Vec<String> = env::args().skip(1).collect();
@@ -187,7 +199,7 @@ fn parse_cli() -> Result<Cli, (i32, String)> {
         if a == "--help" || a == "-h" {
             return Err((
                 0,
-                "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--log PATH] [--] <cmd> [args...]".to_string(),
+                "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--word-style alnum|space] [--log PATH] [--] <cmd> [args...]".to_string(),
             ));
         }
         if let Some(v) = a.strip_prefix("--predict=") {
@@ -202,6 +214,12 @@ fn parse_cli() -> Result<Cli, (i32, String)> {
             i += 1;
             let v = args.get(i).ok_or((2, "missing value for --underline".to_string()))?;
             underline = parse_underline(v).map_err(|e| (2, e))?;
+        } else if let Some(v) = a.strip_prefix("--word-style=") {
+            word_style = parse_word_style(v).map_err(|e| (2, e))?;
+        } else if a == "--word-style" {
+            i += 1;
+            let v = args.get(i).ok_or((2, "missing value for --word-style".to_string()))?;
+            word_style = parse_word_style(v).map_err(|e| (2, e))?;
         } else if let Some(v) = a.strip_prefix("--log=") {
             log_path = Some(v.to_string());
         } else if a == "--log" {
@@ -220,11 +238,15 @@ fn parse_cli() -> Result<Cli, (i32, String)> {
     if cmd.is_empty() {
         return Err((
             2,
-            "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--log PATH] [--] <cmd> [args...]".to_string(),
+            "Usage: pecho [--predict adaptive|always|never] [--underline always|never] [--word-style alnum|space] [--log PATH] [--] <cmd> [args...]".to_string(),
         ));
     }
     Ok(Cli {
-        cfg: Config { predict, underline },
+        cfg: Config {
+            predict,
+            underline,
+            word_style,
+        },
         log_path,
         cmd,
     })
@@ -311,12 +333,17 @@ fn main() {
         std::process::exit(1);
     }
 
+    let stderr_tty = unsafe { libc::isatty(libc::STDERR_FILENO) } == 1;
     let mut cmd = Command::new(&cli.cmd[0]);
     cmd.args(&cli.cmd[1..]);
     unsafe {
         cmd.stdin(Stdio::from_raw_fd_dup(slave_fd))
-            .stdout(Stdio::from_raw_fd_dup(slave_fd))
-            .stderr(Stdio::from_raw_fd_dup(slave_fd));
+            .stdout(Stdio::from_raw_fd_dup(slave_fd));
+        if stderr_tty {
+            cmd.stderr(Stdio::from_raw_fd_dup(slave_fd));
+        } else {
+            cmd.stderr(Stdio::inherit());
+        }
         cmd.pre_exec(move || {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
@@ -465,9 +492,10 @@ fn main() {
             .unwrap_or_else(|| "none".to_string());
         let _ = writeln!(
             f,
-            "[{}] summary predicted={} confirmed={} resets={:?} srtt={}",
+            "[{}] summary predicted={} shown={} confirmed={} resets={:?} srtt={}",
             ts_ms(),
             engine.stats.keys_predicted,
+            engine.stats.keys_shown,
             engine.stats.keys_confirmed,
             engine.stats.resets,
             srtt

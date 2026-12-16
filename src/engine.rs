@@ -17,10 +17,17 @@ pub enum UnderlineMode {
     Never,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordStyle {
+    Alnum,
+    Space,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct Config {
     pub predict: PredictMode,
     pub underline: UnderlineMode,
+    pub word_style: WordStyle,
 }
 
 impl Default for Config {
@@ -28,6 +35,7 @@ impl Default for Config {
         Self {
             predict: PredictMode::Adaptive,
             underline: UnderlineMode::Always,
+            word_style: WordStyle::Alnum,
         }
     }
 }
@@ -36,12 +44,22 @@ impl Default for Config {
 enum Key {
     Char(u8),
     Backspace,
+    Left,
+    Right,
+    KillWord,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     key: Key,
     sent: Instant,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Ext {
+    row: u16,
+    min: u16,
+    max: u16,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -53,14 +71,24 @@ struct Drawn {
     base_col: u16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PCell {
+    Orig(u16),
+    Typed(u8),
+    Blank,
+}
+
 struct Sim {
     cursor_col: u16,
-    cells: BTreeMap<u16, Option<u8>>,
+    end: u16,
+    model: Vec<PCell>,
+    changed: Option<(u16, u16)>,
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
     pub keys_predicted: u64,
+    pub keys_shown: u64,
     pub keys_confirmed: u64,
     pub resets: BTreeMap<&'static str, u64>,
 }
@@ -70,6 +98,10 @@ pub struct Engine {
     ground: GroundTracker,
     pending: VecDeque<Pending>,
     anchor: (u16, u16),
+    ext: Option<Ext>,
+    ext_dirty: bool,
+    base_min: u16,
+    base_end: u16,
     drawn: Option<Drawn>,
     epoch_confirmed: bool,
     suspect: bool,
@@ -80,6 +112,53 @@ pub struct Engine {
     cfg: Config,
     pub stats: Stats,
     logs: Vec<String>,
+}
+
+fn parse_keys(bytes: &[u8]) -> Option<Vec<Key>> {
+    let mut keys = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            0x20..=0x7e => {
+                keys.push(Key::Char(b));
+                i += 1;
+            }
+            0x7f => {
+                keys.push(Key::Backspace);
+                i += 1;
+            }
+            0x17 => {
+                keys.push(Key::KillWord);
+                i += 1;
+            }
+            0x1b => {
+                if bytes.get(i + 1) == Some(&0x7f) {
+                    keys.push(Key::KillWord);
+                    i += 2;
+                } else if matches!(bytes.get(i + 1), Some(&b'[') | Some(&b'O')) {
+                    match bytes.get(i + 2) {
+                        Some(&b'D') => {
+                            keys.push(Key::Left);
+                            i += 3;
+                        }
+                        Some(&b'C') => {
+                            keys.push(Key::Right);
+                            i += 3;
+                        }
+                        _ => return None,
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        if keys.len() > 16 {
+            return None;
+        }
+    }
+    Some(keys)
 }
 
 impl Engine {
@@ -93,6 +172,10 @@ impl Engine {
             ground: GroundTracker::new(),
             pending: VecDeque::new(),
             anchor: (0, 0),
+            ext: None,
+            ext_dirty: false,
+            base_min: 0,
+            base_end: 0,
             drawn: None,
             epoch_confirmed: false,
             suspect: false,
@@ -128,31 +211,208 @@ impl Engine {
         self.mirror.screen().size().1.get()
     }
 
-    fn simulate_n(&self, anchor_col: u16, count: usize) -> Option<Sim> {
-        let cols = self.cols();
-        let mut col = anchor_col;
-        let mut cells = BTreeMap::new();
-        for p in self.pending.iter().take(count) {
-            match p.key {
+    fn is_orig_wide(&self, row: u16, src: u16) -> bool {
+        self.mirror
+            .screen()
+            .cell(row, src)
+            .map(|c| c.is_wide() || c.is_wide_continuation())
+            .unwrap_or(false)
+    }
+
+    fn cell_char(&self, row: u16, cell: PCell) -> Option<char> {
+        match cell {
+            PCell::Typed(c) => Some(c as char),
+            PCell::Blank => Some(' '),
+            PCell::Orig(src) => {
+                if self.is_orig_wide(row, src) {
+                    return None;
+                }
+                Some(
+                    self.mirror
+                        .screen()
+                        .cell(row, src)
+                        .and_then(|c| {
+                            if c.has_contents() {
+                                c.contents().chars().next()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(' '),
+                )
+            }
+        }
+    }
+
+    fn is_model_wide(&self, row: u16, cell: PCell) -> bool {
+        match cell {
+            PCell::Orig(src) => self.is_orig_wide(row, src),
+            PCell::Typed(_) | PCell::Blank => false,
+        }
+    }
+
+    fn simulate_n(&self, count: usize) -> Option<Sim> {
+        let cols = self.cols() as usize;
+        if cols < 3 {
+            return None;
+        }
+        let limit = cols - 2;
+        let row = self.anchor.0;
+        let mut model: Vec<PCell> = (0..cols as u16).map(PCell::Orig).collect();
+        let mut p = self.anchor.1 as usize;
+        let mut end = (self.base_end.max(self.anchor.1)) as usize;
+        let min = self.base_min as usize;
+        if end > limit || p > limit {
+            return None;
+        }
+
+        for pending in self.pending.iter().take(count) {
+            match pending.key {
                 Key::Char(c) => {
-                    if col.saturating_add(2) >= cols {
-                        return None;
+                    if p >= end {
+                        if p >= limit || self.is_model_wide(row, model[p]) {
+                            return None;
+                        }
+                        model[p] = PCell::Typed(c);
+                        p += 1;
+                        end = p;
+                    } else {
+                        if end >= limit {
+                            return None;
+                        }
+                        for col in p..=end {
+                            if self.is_model_wide(row, model[col]) {
+                                return None;
+                            }
+                        }
+                        model.copy_within(p..end, p + 1);
+                        model[p] = PCell::Typed(c);
+                        p += 1;
+                        end += 1;
                     }
-                    cells.insert(col, Some(c));
-                    col += 1;
                 }
                 Key::Backspace => {
-                    if col == 0 {
+                    if p <= min {
                         return None;
                     }
-                    col -= 1;
-                    cells.insert(col, None);
+                    if p >= end {
+                        if self.is_model_wide(row, model[p - 1]) {
+                            return None;
+                        }
+                        model[p - 1] = PCell::Blank;
+                        p -= 1;
+                        end = p;
+                    } else {
+                        for col in (p - 1)..end {
+                            if self.is_model_wide(row, model[col]) {
+                                return None;
+                            }
+                        }
+                        model.copy_within(p..end, p - 1);
+                        model[end - 1] = PCell::Blank;
+                        p -= 1;
+                        end -= 1;
+                    }
+                }
+                Key::Left => {
+                    if p <= min || self.is_model_wide(row, model[p - 1]) {
+                        return None;
+                    }
+                    p -= 1;
+                }
+                Key::Right => {
+                    if p >= end || self.is_model_wide(row, model[p]) {
+                        return None;
+                    }
+                    p += 1;
+                }
+                Key::KillWord => {
+                    if p <= min {
+                        return None;
+                    }
+                    let mut q = p;
+                    match self.cfg.word_style {
+                        WordStyle::Alnum => {
+                            while q > min {
+                                let ch = self.cell_char(row, model[q - 1])?;
+                                if ch.is_alphanumeric() {
+                                    break;
+                                }
+                                q -= 1;
+                            }
+                            while q > min {
+                                let ch = self.cell_char(row, model[q - 1])?;
+                                if !ch.is_alphanumeric() {
+                                    break;
+                                }
+                                q -= 1;
+                            }
+                        }
+                        WordStyle::Space => {
+                            while q > min {
+                                let ch = self.cell_char(row, model[q - 1])?;
+                                if !ch.is_whitespace() {
+                                    break;
+                                }
+                                q -= 1;
+                            }
+                            while q > min {
+                                let ch = self.cell_char(row, model[q - 1])?;
+                                if ch.is_whitespace() {
+                                    break;
+                                }
+                                q -= 1;
+                            }
+                        }
+                    }
+                    if q == p {
+                        return None;
+                    }
+                    let n = p - q;
+                    if p >= end {
+                        for col in q..p {
+                            if self.is_model_wide(row, model[col]) {
+                                return None;
+                            }
+                        }
+                        for cell in &mut model[q..p] {
+                            *cell = PCell::Blank;
+                        }
+                        end = q;
+                    } else {
+                        for col in q..end {
+                            if self.is_model_wide(row, model[col]) {
+                                return None;
+                            }
+                        }
+                        model.copy_within(p..end, q);
+                        for cell in &mut model[(end - n)..end] {
+                            *cell = PCell::Blank;
+                        }
+                        end -= n;
+                    }
+                    p = q;
                 }
             }
         }
+
+        let mut first = None;
+        let mut last = None;
+        for (col, &cell) in model.iter().enumerate() {
+            if cell != PCell::Orig(col as u16) {
+                if first.is_none() {
+                    first = Some(col as u16);
+                }
+                last = Some(col as u16 + 1);
+            }
+        }
+        let changed = first.zip(last);
+
         Some(Sim {
-            cursor_col: col,
-            cells,
+            cursor_col: p as u16,
+            end: end as u16,
+            model,
+            changed,
         })
     }
 
@@ -168,25 +428,23 @@ impl Engine {
         if self.mirror.screen().cursor_position() != self.anchor {
             return false;
         }
-        let Some(sim) = self.simulate_n(self.anchor.1, self.pending.len()) else {
+        let Some(sim) = self.simulate_n(self.pending.len()) else {
             return false;
         };
-        let Some(&start) = sim.cells.keys().next() else {
-            return false;
-        };
-        let end = *sim.cells.keys().last().unwrap() + 1;
-        let row = self.anchor.0;
-        let cols = self.cols();
-        let check_start = start.saturating_sub(1);
-        let check_end = end.min(cols.saturating_sub(1));
-        for col in check_start..=check_end {
-            if let Some(cell) = self.mirror.screen().cell(row, col) {
-                if cell.is_wide() || cell.is_wide_continuation() {
+        if let Some((lo, hi)) = sim.changed {
+            let row = self.anchor.0;
+            let cols = self.cols();
+            let check_start = lo.saturating_sub(1);
+            let check_end = hi.min(cols.saturating_sub(1));
+            for col in check_start..=check_end {
+                if self.is_orig_wide(row, col) {
                     return false;
                 }
             }
+            true
+        } else {
+            sim.cursor_col != self.anchor.1
         }
-        true
     }
 
     fn undo_drawn(&self, d: &Drawn, out: &mut Vec<u8>) {
@@ -195,7 +453,7 @@ impl Engine {
             if let Some(cell) = self.mirror.screen().cell(d.row, col) {
                 write_cell(out, cell);
             } else {
-                out.extend_from_slice(b"\x1b[0m ");
+                out.extend_from_slice(b"\x1b[0m\x1b[X\x1b[1C");
             }
         }
         move_col(out, d.end, d.base_col);
@@ -203,37 +461,41 @@ impl Engine {
     }
 
     fn draw(&mut self, out: &mut Vec<u8>) {
-        let Some(sim) = self.simulate_n(self.anchor.1, self.pending.len()) else {
+        let Some(sim) = self.simulate_n(self.pending.len()) else {
             return;
         };
-        let Some(&start) = sim.cells.keys().next() else {
-            return;
-        };
-        let end = *sim.cells.keys().last().unwrap() + 1;
+        let (lo, hi) = sim.changed.unwrap_or((self.anchor.1, self.anchor.1));
+        let row = self.anchor.0;
 
-        move_col(out, self.anchor.1, start);
+        move_col(out, self.anchor.1, lo);
         let attrs = self.mirror.screen().attributes_formatted();
-        for col in start..end {
-            match sim.cells.get(&col) {
-                Some(Some(ch)) => {
+        for col in lo..hi {
+            match sim.model[col as usize] {
+                PCell::Typed(ch) => {
                     out.extend_from_slice(attrs.as_bytes());
                     if self.flag {
                         out.extend_from_slice(b"\x1b[4m");
                     }
-                    out.push(*ch);
-                    self.stats.keys_predicted += 1;
+                    out.push(ch);
                 }
-                Some(None) | None => {
+                PCell::Orig(src) => {
+                    if let Some(cell) = self.mirror.screen().cell(row, src) {
+                        write_cell(out, cell);
+                    } else {
+                        out.extend_from_slice(b"\x1b[0m\x1b[X\x1b[1C");
+                    }
+                }
+                PCell::Blank => {
                     out.extend_from_slice(b"\x1b[0m\x1b[X\x1b[1C");
                 }
             }
         }
-        move_col(out, end, sim.cursor_col);
+        move_col(out, hi, sim.cursor_col);
         out.extend_from_slice(attrs.as_bytes());
         self.drawn = Some(Drawn {
-            row: self.anchor.0,
-            start,
-            end,
+            row,
+            start: lo,
+            end: hi,
             cursor_col: sim.cursor_col,
             base_col: self.anchor.1,
         });
@@ -247,7 +509,22 @@ impl Engine {
         self.pending.clear();
         self.epoch_confirmed = false;
         self.suspect = false;
+        if reason != "edge" {
+            self.ext_dirty = true;
+        }
         self.reset_at = Some(now);
+    }
+
+    fn last_nonblank_col(&self, row: u16) -> Option<u16> {
+        let cols = self.cols();
+        for col in (0..cols).rev() {
+            if let Some(cell) = self.mirror.screen().cell(row, col) {
+                if cell.has_contents() && !cell.contents().is_empty() && cell.contents() != " " {
+                    return Some(col);
+                }
+            }
+        }
+        None
     }
 
     pub fn on_input(&mut self, bytes: &[u8], now: Instant, out: &mut Vec<u8>) {
@@ -257,26 +534,40 @@ impl Engine {
         if bytes.is_empty() {
             return;
         }
-        let predictable = bytes.len() <= 16
-            && bytes.iter().all(|&b| (0x20..=0x7e).contains(&b) || b == 0x7f);
-        if !predictable {
+        let Some(keys) = parse_keys(bytes) else {
             self.reset_epoch("unpredictable", now);
             return;
-        }
+        };
 
         if self.pending.is_empty() {
-            self.anchor = self.mirror.screen().cursor_position();
-        }
-        for &b in bytes {
-            let key = if b == 0x7f {
-                Key::Backspace
+            let (r, c) = self.mirror.screen().cursor_position();
+            self.anchor = (r, c);
+            if let Some(e) = self.ext.filter(|e| e.row == r) {
+                self.base_min = e.min.min(c);
+                let lnb_end = self
+                    .last_nonblank_col(r)
+                    .map(|col| col.saturating_add(1))
+                    .unwrap_or(c);
+                self.base_end = if self.ext_dirty {
+                    c
+                } else {
+                    c.max(e.max.min(lnb_end))
+                };
             } else {
-                Key::Char(b)
-            };
-            self.pending.push_back(Pending { key, sent: now });
+                self.base_min = c;
+                self.base_end = c;
+            }
         }
 
-        if self.simulate_n(self.anchor.1, self.pending.len()).is_none() {
+        self.stats.keys_predicted += keys.len() as u64;
+        for key in &keys {
+            self.pending.push_back(Pending {
+                key: *key,
+                sent: now,
+            });
+        }
+
+        if self.simulate_n(self.pending.len()).is_none() {
             self.reset_epoch("edge", now);
             return;
         }
@@ -286,6 +577,7 @@ impl Engine {
                 self.undo_drawn(&d, out);
             }
             self.draw(out);
+            self.stats.keys_shown += keys.len() as u64;
         }
     }
 
@@ -300,6 +592,10 @@ impl Engine {
             self.undo_drawn(&d, &mut temp);
         }
 
+        let sims: Vec<Option<Sim>> = (1..=self.pending.len())
+            .map(|k| self.simulate_n(k))
+            .collect();
+
         temp.extend_from_slice(bytes);
         self.mirror.process(bytes);
         self.ground.feed(bytes);
@@ -308,23 +604,45 @@ impl Engine {
         if self.pending.is_empty() {
             self.anchor = (r, c);
             self.suspect = false;
+            if self.ground.is_ground() {
+                match self.ext {
+                    Some(ref mut e) if e.row == r => {
+                        e.min = e.min.min(c);
+                        e.max = if self.ext_dirty { c } else { e.max.max(c) };
+                    }
+                    _ => {
+                        self.ext = Some(Ext {
+                            row: r,
+                            min: c,
+                            max: c,
+                        });
+                    }
+                }
+                self.ext_dirty = false;
+            }
         } else {
             let mut matched = false;
             for k in (1..=self.pending.len()).rev() {
-                let Some(sim) = self.simulate_n(self.anchor.1, k) else {
+                let Some(ref sim) = sims[k - 1] else {
                     continue;
                 };
                 if r != self.anchor.0 || c != sim.cursor_col {
                     continue;
                 }
-                let cells_ok = sim.cells.iter().all(|(&col, val)| match val {
-                    Some(ch) => self
+                let cells_ok = sim.model.iter().enumerate().all(|(col, &cell)| match cell {
+                    PCell::Typed(ch) => self
                         .mirror
                         .screen()
-                        .cell(r, col)
-                        .map(|cell| cell.contents().as_bytes() == [*ch])
+                        .cell(r, col as u16)
+                        .map(|mc| {
+                            if ch == b' ' {
+                                !mc.has_contents() || mc.contents() == " "
+                            } else {
+                                mc.contents().as_bytes() == [ch]
+                            }
+                        })
                         .unwrap_or(false),
-                    None => true,
+                    PCell::Orig(_) | PCell::Blank => true,
                 });
                 if cells_ok {
                     let sample_ms = now
@@ -335,14 +653,22 @@ impl Engine {
                         Some(s) => 0.875 * s + 0.125 * sample_ms,
                         None => sample_ms,
                     });
-                    if sim.cells.values().any(|v| v.is_some()) {
+                    if sim.model.iter().any(|m| matches!(m, PCell::Typed(_))) {
                         self.epoch_confirmed = true;
                     }
                     self.stats.keys_confirmed += k as u64;
                     for _ in 0..k {
                         self.pending.pop_front();
                     }
+                    self.base_end = sim.end;
                     self.anchor = (r, c);
+                    let old_min = self.ext.filter(|e| e.row == r).map(|e| e.min).unwrap_or(c);
+                    self.ext = Some(Ext {
+                        row: r,
+                        min: old_min.min(c),
+                        max: sim.end.max(c),
+                    });
+                    self.ext_dirty = false;
                     self.suspect = false;
                     matched = true;
                     break;
@@ -413,6 +739,7 @@ impl Engine {
             self.undo_drawn(&d, out);
         }
         self.reset_epoch("resize", now);
+        self.ext = None;
         let r = NonZeroU16::new(rows.max(1)).unwrap();
         let c = NonZeroU16::new(cols.max(1)).unwrap();
         self.mirror.set_size(r, c);
