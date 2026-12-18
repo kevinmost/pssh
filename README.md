@@ -9,13 +9,13 @@
 With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads a prebuilt binary (macOS and Linux):
 
 ```sh
-cargo binstall --git https://github.com/kevinmost/pssh pssh
+cargo binstall pssh
 ```
 
 Or build from source:
 
 ```sh
-cargo install --git https://github.com/kevinmost/pssh
+cargo install pssh
 ```
 
 Prebuilt binaries are also attached to each [GitHub release](https://github.com/kevinmost/pssh/releases).
