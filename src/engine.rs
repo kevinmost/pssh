@@ -77,6 +77,12 @@ struct Sim {
     changed: Option<(u16, u16)>,
 }
 
+/// Typed characters whose echoes were still in flight when an epoch was reset.
+struct Resync {
+    keys: Vec<(u8, Instant)>,
+}
+const RESYNC_MAX_KEYS: usize = 64;
+
 #[derive(Debug, Default, Clone)]
 pub struct Stats {
     pub keys_predicted: u64,
@@ -89,6 +95,7 @@ pub struct Engine {
     mirror: vt100::Parser,
     ground: GroundTracker,
     pending: VecDeque<Pending>,
+    resync: Option<Resync>,
     anchor: (u16, u16),
     ext: Option<Ext>,
     ext_dirty: bool,
@@ -161,6 +168,7 @@ impl Engine {
             mirror: vt100::Parser::new(r, c, 0),
             ground: GroundTracker::new(),
             pending: VecDeque::new(),
+            resync: None,
             anchor: (0, 0),
             ext: None,
             ext_dirty: false,
@@ -185,7 +193,7 @@ impl Engine {
     }
 
     pub fn has_pending(&self) -> bool {
-        !self.pending.is_empty() || self.drawn.is_some()
+        !self.pending.is_empty() || self.drawn.is_some() || self.resync.is_some()
     }
 
     pub fn srtt_ms(&self) -> Option<f64> {
@@ -493,6 +501,24 @@ impl Engine {
             *self.stats.resets.entry(reason).or_insert(0) += 1;
             self.logs.push(format!("reset_epoch({reason})"));
         }
+        self.resync = if reason == "edge"
+            && !self.pending.is_empty()
+            && self.pending.len() <= RESYNC_MAX_KEYS
+            && self.pending.iter().all(|p| matches!(p.key, Key::Char(_)))
+        {
+            Some(Resync {
+                keys: self
+                    .pending
+                    .iter()
+                    .filter_map(|p| match p.key {
+                        Key::Char(c) => Some((c, p.sent)),
+                        _ => None,
+                    })
+                    .collect(),
+            })
+        } else {
+            None
+        };
         self.pending.clear();
         self.epoch_confirmed = false;
         self.suspect = false;
@@ -525,6 +551,21 @@ impl Engine {
             self.reset_epoch("unpredictable", now);
             return;
         };
+
+        if let Some(rs) = self.resync.as_mut() {
+            if keys.iter().all(|k| matches!(k, Key::Char(_)))
+                && rs.keys.len() + keys.len() <= RESYNC_MAX_KEYS
+            {
+                for k in &keys {
+                    if let Key::Char(c) = k {
+                        rs.keys.push((*c, now));
+                    }
+                }
+                self.stats.keys_predicted += keys.len() as u64;
+                return;
+            }
+            self.resync = None;
+        }
 
         if self.pending.is_empty() {
             let (r, c) = self.mirror.screen().cursor_position();
@@ -584,6 +625,7 @@ impl Engine {
             .collect();
 
         temp.extend_from_slice(bytes);
+        let before = self.mirror.screen().cursor_position();
         self.mirror.process(bytes);
         self.ground.feed(bytes);
 
@@ -607,6 +649,7 @@ impl Engine {
                 }
                 self.ext_dirty = false;
             }
+            self.try_resync(before, (r, c), now);
         } else {
             let mut matched = false;
             for k in (1..=self.pending.len()).rev() {
@@ -681,6 +724,74 @@ impl Engine {
         }
     }
 
+    fn try_resync(&mut self, before: (u16, u16), after: (u16, u16), now: Instant) {
+        let Some(rs) = self.resync.as_ref() else {
+            return;
+        };
+        let (r0, c0) = before;
+        let (r, c) = after;
+        if r != r0 || c <= c0 || !self.ground.is_ground() {
+            return;
+        }
+        let n = (c - c0) as usize;
+        if n > rs.keys.len() {
+            return;
+        }
+        // What the remote left in the cells the cursor just crossed.
+        let mut written = Vec::with_capacity(n);
+        for col in c0..c {
+            let Some(cell) = self.mirror.screen().cell(r, col) else {
+                return;
+            };
+            if !cell.has_contents() {
+                written.push(b' ');
+            } else if let [b] = cell.contents().as_bytes() {
+                written.push(*b);
+            } else {
+                return;
+            }
+        }
+        if written.iter().all(|&b| b == b' ') {
+            return;
+        }
+        let Some(off) = (0..=rs.keys.len() - n)
+            .find(|&s| rs.keys[s..s + n].iter().map(|k| k.0).eq(written.iter().copied()))
+        else {
+            return;
+        };
+        let sample_ms = now
+            .saturating_duration_since(rs.keys[off + n - 1].1)
+            .as_secs_f64()
+            * 1000.0;
+        let rest: Vec<(u8, Instant)> = rs.keys[off + n..].to_vec();
+        self.resync = None;
+        self.srtt_ms = Some(match self.srtt_ms {
+            Some(s) => 0.875 * s + 0.125 * sample_ms,
+            None => sample_ms,
+        });
+        self.epoch_confirmed = true;
+        self.suspect = false;
+        self.stats.keys_confirmed += n as u64;
+        self.anchor = (r, c);
+        let min = self
+            .ext
+            .filter(|e| e.row == r)
+            .map(|e| e.min)
+            .unwrap_or(c0)
+            .min(c0);
+        self.base_min = min;
+        self.base_end = c;
+        self.ext = Some(Ext { row: r, min, max: c });
+        self.ext_dirty = false;
+        for (ch, sent) in rest {
+            self.pending.push_back(Pending {
+                key: Key::Char(ch),
+                sent,
+            });
+        }
+        self.logs.push("resync".to_string());
+    }
+
     fn update_gates(&mut self) {
         self.show = match self.cfg.predict {
             PredictMode::Always => true,
@@ -715,6 +826,16 @@ impl Engine {
                 debug_assert!(self.ground.is_ground());
                 self.drawn = None;
                 self.undo_drawn(&d, out);
+            }
+        }
+        if let Some(rs) = &self.resync {
+            if rs
+                .keys
+                .first()
+                .map(|k| now.saturating_duration_since(k.1) > expire)
+                .unwrap_or(true)
+            {
+                self.resync = None;
             }
         }
     }

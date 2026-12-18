@@ -895,3 +895,100 @@ fn t22_fuzz_line_editor_with_lag_and_splits() {
         h.assert_converged();
     }
 }
+
+#[test]
+fn t23_resync_after_edge_while_typing() {
+    let mut h = Harness::new(24, 20);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"abcdefghijklmno");
+    assert_eq!(h.reference.screen().cursor_position(), (0, 17));
+
+    h.advance(30);
+    h.input(b"p");
+    h.advance(30);
+    h.input(b"q");
+    h.advance(30);
+    h.server(b"p");
+    h.advance(30);
+    h.input(b"r");
+    h.advance(30);
+    h.server(b"q");
+    h.advance(30);
+    h.input(b"s");
+    h.advance(30);
+    h.server(b"r \r\x1b[K");
+    h.advance(30);
+    h.input(b"t");
+    h.advance(30);
+    h.server(b"s");
+
+    assert_eq!(h.real.screen().cell(1, 1).unwrap().contents(), "t");
+    assert_ne!(h.reference.screen().cell(1, 1).unwrap().contents(), "t");
+
+    h.advance(30);
+    let out = h.input(b"u");
+    assert!(!out.is_empty());
+    assert_eq!(h.real.screen().cell(1, 2).unwrap().contents(), "u");
+
+    h.advance(30);
+    h.server(b"t");
+    h.advance(30);
+    h.server(b"u");
+    h.assert_converged();
+    assert!(!h.engine.has_pending());
+}
+
+#[test]
+fn t24_resync_without_echo_shows_nothing() {
+    let mut h = Harness::new(24, 20);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"abcdefghijklmno");
+    h.advance(30);
+    h.input(b"p");
+    h.advance(30);
+    h.server(b"p");
+    h.advance(30);
+    h.input(b"q");
+
+    for &b in b"secret" {
+        h.advance(50);
+        let out = h.input(&[b]);
+        assert!(out.is_empty());
+        h.assert_converged();
+        h.tick();
+    }
+    h.advance(5000);
+    h.tick();
+    h.assert_converged();
+    assert!(!h.engine.has_pending());
+}
+
+#[test]
+fn t25_resync_abandoned_on_other_key() {
+    let mut h = Harness::new(24, 20);
+    h.server(b"$ ");
+    type_confirmed(&mut h, b"abcdefghijklmno");
+    h.advance(30);
+    h.input(b"p");
+    h.advance(30);
+    h.input(b"q");
+
+    h.advance(30);
+    h.input(b"\x7f");
+    h.advance(30);
+    h.input(b"x");
+
+    h.advance(30);
+    h.server(b"p");
+    h.advance(30);
+    h.server(b"q");
+    h.advance(30);
+    h.server(b"\x08 \x08");
+    h.advance(30);
+    h.server(b"x");
+
+    h.advance(5000);
+    h.tick();
+    h.finish();
+    h.assert_converged();
+}
