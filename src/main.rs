@@ -202,7 +202,32 @@ fn flush_logs(log_file: &mut Option<File>, engine: &mut Engine) {
     }
 }
 
+fn version_string() -> String {
+    match option_env!("PSSH_GIT_HASH") {
+        Some(hash) => format!("pssh {} ({hash})", env!("CARGO_PKG_VERSION")),
+        None => format!("pssh {}", env!("CARGO_PKG_VERSION")),
+    }
+}
+
+/// `pssh --version`: our version, then whatever the configured ssh says for `-V`.
+fn print_version_and_exit() -> ! {
+    println!("{}", version_string());
+    let _ = std::io::stdout().flush();
+    if let Ok(cli) = load_cli() {
+        let mut cmd = cli.passthrough_cmd;
+        cmd.pop(); // the `--version` argument
+        cmd.push("-V".to_string());
+        let _ = Command::new(&cmd[0]).args(&cmd[1..]).status();
+    }
+    std::process::exit(0);
+}
+
 fn main() {
+    let mut args = env::args().skip(1);
+    if args.next().as_deref() == Some("--version") && args.next().is_none() {
+        print_version_and_exit();
+    }
+
     let cli = match load_cli() {
         Ok(c) => c,
         Err((code, msg)) => {

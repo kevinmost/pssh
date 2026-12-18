@@ -1,6 +1,6 @@
 # pssh
 
-`ssh` with predictive local echo for laggy links. Run it exactly like `ssh` — every argument is passed straight through to `ssh` untouched.
+`ssh` with predictive local echo for laggy links. Run it exactly like `ssh` — every argument except `--version` is passed straight through to `ssh` untouched.
 
 `pssh` spawns `ssh` in a PTY, passes all I/O through unchanged, and speculatively draws typed characters and line-editing actions (underlined) on the terminal before the remote echo arrives. Predicted keys: printable ASCII (`0x20..=0x7e`), Backspace (`0x7f`), Left/Right arrows (`ESC [ D`/`C` and `ESC O D`/`C`), `Ctrl+W`, and `Alt+Backspace`, including insertion and deletion in the middle of a line. Native terminal scrollback is preserved by undoing any active overlay before writing new server output.
 
@@ -74,7 +74,7 @@ Nushell has no `ssh` completion of its own. This forwards to your external compl
 
 ## Configuration
 
-`pssh` has no flags of its own. All configuration is via an optional TOML file at `$XDG_CONFIG_HOME/pssh/pssh.toml` (or `~/.config/pssh/pssh.toml` when `XDG_CONFIG_HOME` is unset or empty). If the file does not exist, defaults are used.
+`pssh` has one flag of its own: `pssh --version` prints the pssh version and commit, followed by the output of `ssh -V`. Every other argument, including `-V`, goes to `ssh`. All configuration is via an optional TOML file at `$XDG_CONFIG_HOME/pssh/pssh.toml` (or `~/.config/pssh/pssh.toml` when `XDG_CONFIG_HOME` is unset or empty). If the file does not exist, defaults are used.
 
 | Key | Type / Values | Default | Description |
 |---|---|---|---|

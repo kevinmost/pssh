@@ -4,6 +4,7 @@ import contextlib
 import fcntl
 import os
 import pty
+import re
 import select
 import stat
 import struct
@@ -387,6 +388,30 @@ def t15():
         assert os.path.exists(log_path), "PTY loop did not run for -t"
 
 
+def t16():
+    pat = re.compile(r"^pssh \d+\.\d+\.\d+( \([0-9a-f]{7}\))?$")
+    with make_config_env('ssh = "echo"\n') as (_, env):
+        r1 = subprocess.run([PSSH, "--version"], env=env, capture_output=True, text=True, timeout=10)
+        assert r1.returncode == 0, f"r1.rc={r1.returncode} stderr={r1.stderr!r}"
+        lines1 = r1.stdout.splitlines()
+        assert len(lines1) == 2, f"lines1={lines1!r}"
+        assert pat.match(lines1[0]), f"line0={lines1[0]!r}"
+        assert lines1[1] == "-V", f"line1={lines1[1]!r}"
+
+        r3 = subprocess.run(
+            [PSSH, "--version", "x"], env=env, capture_output=True, text=True, timeout=10
+        )
+        assert r3.returncode == 0, f"r3.rc={r3.returncode}"
+        assert r3.stdout.strip() == "--version x", f"r3.stdout={r3.stdout!r}"
+
+    with make_config_env('ssh = "/nonexistent/pssh-test-ssh"\n') as (_, env):
+        r2 = subprocess.run([PSSH, "--version"], env=env, capture_output=True, text=True, timeout=10)
+        assert r2.returncode == 0, f"r2.rc={r2.returncode} stderr={r2.stderr!r}"
+        lines2 = r2.stdout.splitlines()
+        assert len(lines2) == 1, f"lines2={lines2!r}"
+        assert pat.match(lines2[0]), f"line0={lines2[0]!r}"
+
+
 def main():
     tests = [
         ("T1", t1),
@@ -404,6 +429,7 @@ def main():
         ("T13", t13),
         ("T14", t14),
         ("T15", t15),
+        ("T16", t16),
     ]
     failed = 0
     for name, fn in tests:
