@@ -20,11 +20,7 @@ cargo install --git https://github.com/kevinmost/pssh
 
 Prebuilt binaries are also attached to each [GitHub release](https://github.com/kevinmost/pssh/releases).
 
-Then, to use it whenever you type `ssh`, add this to your zsh or bash startup file (recommended; see [Using it as `ssh`](#using-it-as-ssh)):
-
-```sh
-function ssh { pssh "$@"; }
-```
+Then set up your shell so that typing `ssh` runs `pssh` (recommended): see [Using it as `ssh`](#using-it-as-ssh) for zsh, bash, fish and nushell.
 
 ## Usage
 
@@ -38,13 +34,43 @@ Examples:
 
 ## Using it as `ssh`
 
-To have `ssh` run `pssh` in your interactive shell, define a function in your zsh or bash startup file:
+To have `ssh` run `pssh` in your interactive shell, define a wrapper named `ssh` in your shell's startup file. Each wrapper below keeps the completion you already get for `ssh` (hosts and options). Scripts and other programs such as `git`, `scp` and `rsync` are unaffected, because they never see shell functions.
+
+### zsh and bash
 
 ```sh
 function ssh { pssh "$@"; }
 ```
 
-Use a function rather than an alias: the shell then completes it as plain `ssh` (hosts and options) with no extra setup, whereas zsh expands an alias before completing and `pssh` has no completion of its own. `command ssh` runs the real `ssh`. Scripts and other programs such as `git`, `scp` and `rsync` are unaffected, because they never see shell functions.
+Use a function rather than an alias: the shell then completes it as plain `ssh` with no extra setup, whereas zsh expands an alias before completing and `pssh` has no completion of its own. `command ssh` runs the real `ssh`.
+
+### fish
+
+In `~/.config/fish/config.fish`:
+
+```fish
+function ssh
+    pssh $argv
+end
+```
+
+fish looks up completions by command name, so the function keeps fish's `ssh` completions. `command ssh` runs the real `ssh`.
+
+### nushell
+
+In `config.nu`:
+
+```nu
+def "nu-complete ssh" [context: string] {
+    let completer = $env.config.completions.external.completer?
+    if $completer == null { return null }
+    do $completer ($context | split row --regex '\s+')
+}
+
+def --wrapped ssh [...args: string@"nu-complete ssh"] { ^pssh ...$args }
+```
+
+Nushell has no `ssh` completion of its own. This forwards to your external completer (such as carapace) exactly as plain `ssh` would, and falls back to file completion if you have none. A plain `alias ssh = pssh` would ask the completer about `pssh` instead. `^ssh` runs the real `ssh`.
 
 ## Configuration
 
