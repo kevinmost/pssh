@@ -3,7 +3,13 @@ name = "pssh"
 version = "0.1.0"
 edition = "2021"
 description = "ssh with predictive local echo for laggy links"
-publish = false
+license = "Apache-2.0"
+repository = "https://github.com/kevinmost/pssh"
+homepage = "https://github.com/kevinmost/pssh"
+readme = "README.md"
+keywords = ["ssh", "terminal", "pty", "latency", "cli"]
+categories = ["command-line-utilities"]
+exclude = [".github/"]
 
 [lib]
 name = "pssh"

@@ -4,6 +4,15 @@
 
 `pssh` spawns `ssh` in a PTY, passes all I/O through unchanged, and speculatively draws typed characters and line-editing actions (underlined) on the terminal before the remote echo arrives. Predicted keys: printable ASCII (`0x20..=0x7e`), Backspace (`0x7f`), Left/Right arrows (`ESC [ D`/`C` and `ESC O D`/`C`), `Ctrl+W`, and `Alt+Backspace`, including insertion and deletion in the middle of a line. Native terminal scrollback is preserved by undoing any active overlay before writing new server output.
 
+## Install
+
+```sh
+cargo binstall --git https://github.com/kevinmost/pssh pssh   # prebuilt binary (macOS, Linux)
+cargo install --git https://github.com/kevinmost/pssh          # build from source
+```
+
+Prebuilt binaries are also attached to each [GitHub release](https://github.com/kevinmost/pssh/releases).
+
 ## Usage
 
 ```sh
@@ -62,3 +71,7 @@ cargo test
 cargo build && python3 tools/e2e.py   # end-to-end pty tests, use the debug build
 cargo install --path .                # installs to ~/.cargo/bin/pssh
 ```
+
+## License
+
+Copyright 2026 Kevin Most. Licensed under the [Apache License, Version 2.0](LICENSE).
