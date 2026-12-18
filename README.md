@@ -6,12 +6,25 @@
 
 ## Install
 
+With [cargo-binstall](https://github.com/cargo-bins/cargo-binstall), which downloads a prebuilt binary (macOS and Linux):
+
 ```sh
-cargo binstall --git https://github.com/kevinmost/pssh pssh   # prebuilt binary (macOS, Linux)
-cargo install --git https://github.com/kevinmost/pssh          # build from source
+cargo binstall --git https://github.com/kevinmost/pssh pssh
+```
+
+Or build from source:
+
+```sh
+cargo install --git https://github.com/kevinmost/pssh
 ```
 
 Prebuilt binaries are also attached to each [GitHub release](https://github.com/kevinmost/pssh/releases).
+
+Then, to use it whenever you type `ssh`, add this to your zsh or bash startup file (recommended; see [Using it as `ssh`](#using-it-as-ssh)):
+
+```sh
+function ssh { pssh "$@"; }
+```
 
 ## Usage
 
