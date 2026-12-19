@@ -1,6 +1,6 @@
 [package]
 name = "pssh"
-version = "0.1.3"
+version = "0.1.4"
 edition = "2021"
 description = "ssh with predictive local echo for laggy links"
 license = "Apache-2.0"
