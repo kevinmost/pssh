@@ -150,6 +150,24 @@ struct Cli {
     cmd: Vec<String>,
     passthrough_cmd: Vec<String>,
     interactive: bool,
+    reconnect: bool,
+    reconnect_gate_secs: u64,
+}
+
+fn on_path(name: &str) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(path_var) = env::var_os("PATH") else {
+        return false;
+    };
+    for dir in env::split_paths(&path_var) {
+        let candidate = dir.join(name);
+        if let Ok(meta) = std::fs::metadata(&candidate) {
+            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn load_cli() -> Result<Cli, (i32, String)> {
@@ -159,10 +177,14 @@ fn load_cli() -> Result<Cli, (i32, String)> {
         .map(|v| !v.is_empty())
         .unwrap_or(false);
 
-    let settings = match config::config_path(xdg.as_deref(), home.as_deref()) {
+    let mut settings = match config::config_path(xdg.as_deref(), home.as_deref()) {
         Some(path) => config::load(&path, home.as_deref(), in_kitty).map_err(|e| (2, e))?,
-        None => config::Settings::default(),
+        None => config::parse("", home.as_deref(), in_kitty).map_err(|e| (2, e))?,
     };
+
+    if settings.kitty_auto && on_path("kitten") {
+        settings.ssh = vec!["kitten".to_string(), "ssh".to_string()];
+    }
 
     let ssh_args: Vec<String> = env::args().skip(1).collect();
     let interactive = config::is_interactive_ssh(&ssh_args);
@@ -182,6 +204,8 @@ fn load_cli() -> Result<Cli, (i32, String)> {
         cmd,
         passthrough_cmd,
         interactive,
+        reconnect: settings.reconnect,
+        reconnect_gate_secs: settings.reconnect_gate_secs,
     })
 }
 
@@ -222,6 +246,245 @@ fn print_version_and_exit() -> ! {
     std::process::exit(0);
 }
 
+struct Session {
+    master_fd: RawFd,
+    child: std::process::Child,
+    engine: Engine,
+    started: Instant,
+}
+
+enum End {
+    ChildGone,
+    StdinClosed,
+    Signal,
+}
+
+fn start_session(cli: &Cli) -> Result<Session, (i32, String)> {
+    let (rows, cols) = get_winsize(libc::STDIN_FILENO);
+    let mut engine = Engine::new(rows, cols, cli.cfg);
+
+    let (cpr, early_input) = read_cpr(libc::STDIN_FILENO, libc::STDOUT_FILENO);
+    if let Some((r, c)) = cpr {
+        engine.set_cursor_hint(r, c);
+    }
+
+    let mut master_fd: RawFd = -1;
+    let mut slave_fd: RawFd = -1;
+    let mut ws = libc::winsize {
+        ws_row: rows,
+        ws_col: cols,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    if unsafe {
+        libc::openpty(
+            &mut master_fd,
+            &mut slave_fd,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut ws,
+        )
+    } != 0
+    {
+        return Err((
+            1,
+            format!("pssh: openpty: {}", std::io::Error::last_os_error()),
+        ));
+    }
+
+    let stderr_tty = unsafe { libc::isatty(libc::STDERR_FILENO) } == 1;
+    let mut cmd = Command::new(&cli.cmd[0]);
+    cmd.args(&cli.cmd[1..]);
+    unsafe {
+        cmd.stdin(Stdio::from_raw_fd_dup(slave_fd))
+            .stdout(Stdio::from_raw_fd_dup(slave_fd));
+        if stderr_tty {
+            cmd.stderr(Stdio::from_raw_fd_dup(slave_fd));
+        } else {
+            cmd.stderr(Stdio::inherit());
+        }
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+
+    let child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            unsafe {
+                libc::close(slave_fd);
+                libc::close(master_fd);
+            }
+            return Err((127, format!("pssh: spawn {}: {e}", cli.cmd[0])));
+        }
+    };
+    unsafe {
+        libc::close(slave_fd);
+    }
+
+    if !early_input.is_empty() {
+        let _ = write_all_fd(master_fd, &early_input);
+    }
+
+    Ok(Session {
+        master_fd,
+        child,
+        engine,
+        started: Instant::now(),
+    })
+}
+
+fn run_session(
+    s: &mut Session,
+    sigwinch: &AtomicBool,
+    sigterm: &AtomicBool,
+    log_file: &mut Option<File>,
+) -> End {
+    let mut buf = [0u8; 4096];
+    let mut out = Vec::with_capacity(4096);
+
+    loop {
+        if sigterm.load(Ordering::Relaxed) {
+            return End::Signal;
+        }
+        if sigwinch.swap(false, Ordering::Relaxed) {
+            let (nr, nc) = get_winsize(libc::STDIN_FILENO);
+            set_winsize(s.master_fd, nr, nc);
+            out.clear();
+            s.engine.on_resize(nr, nc, Instant::now(), &mut out);
+            if !out.is_empty() {
+                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
+            }
+        }
+
+        let timeout_ms = if s.engine.has_pending() { 20 } else { 500 };
+        let mut pfds = [
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: s.master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return End::ChildGone;
+        }
+
+        let now = Instant::now();
+
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                return End::StdinClosed;
+            }
+            let input = &buf[..n as usize];
+            out.clear();
+            s.engine.on_input(input, now, &mut out);
+            if !out.is_empty() {
+                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
+            }
+            let _ = write_all_fd(s.master_fd, input);
+        } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            return End::StdinClosed;
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    s.master_fd,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n <= 0 {
+                return End::ChildGone;
+            }
+            out.clear();
+            s.engine.on_output(&buf[..n as usize], now, &mut out);
+            if !out.is_empty() {
+                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
+            }
+        } else if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            return End::ChildGone;
+        }
+
+        out.clear();
+        s.engine.on_tick(Instant::now(), &mut out);
+        if !out.is_empty() {
+            let _ = write_all_fd(libc::STDOUT_FILENO, &out);
+        }
+        flush_logs(log_file, &mut s.engine);
+    }
+}
+
+fn wait_or_quit(d: Duration, sigterm: &AtomicBool) -> bool {
+    let deadline = Instant::now() + d;
+    let mut tmp = [0u8; 256];
+    loop {
+        if sigterm.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        let slice = deadline
+            .duration_since(now)
+            .as_millis()
+            .min(200) as i32;
+        let mut pfd = libc::pollfd {
+            fd: libc::STDIN_FILENO,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let r = unsafe { libc::poll(&mut pfd, 1, slice) };
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        if r > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    tmp.as_mut_ptr() as *mut libc::c_void,
+                    tmp.len(),
+                )
+            };
+            if n <= 0 {
+                return false;
+            }
+            if tmp[..n as usize].contains(&0x03) {
+                return false;
+            }
+        } else if r > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            return false;
+        }
+    }
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     if args.next().as_deref() == Some("--version") && args.next().is_none() {
@@ -254,9 +517,6 @@ fn main() {
             .ok()
     });
 
-    let (rows, cols) = get_winsize(libc::STDIN_FILENO);
-    let mut engine = Engine::new(rows, cols, cli.cfg);
-
     let termios_guard = match TermiosGuard::enter_raw(libc::STDIN_FILENO) {
         Ok(g) => g,
         Err(e) => {
@@ -265,204 +525,86 @@ fn main() {
         }
     };
 
-    let (cpr, early_input) = read_cpr(libc::STDIN_FILENO, libc::STDOUT_FILENO);
-    if let Some((r, c)) = cpr {
-        engine.set_cursor_hint(r, c);
-    }
-
-    let mut master_fd: RawFd = -1;
-    let mut slave_fd: RawFd = -1;
-    let mut ws = libc::winsize {
-        ws_row: rows,
-        ws_col: cols,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    if unsafe {
-        libc::openpty(
-            &mut master_fd,
-            &mut slave_fd,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            &mut ws,
-        )
-    } != 0
-    {
-        drop(termios_guard);
-        eprintln!("pssh: openpty: {}", std::io::Error::last_os_error());
-        std::process::exit(1);
-    }
-
-    let stderr_tty = unsafe { libc::isatty(libc::STDERR_FILENO) } == 1;
-    let mut cmd = Command::new(&cli.cmd[0]);
-    cmd.args(&cli.cmd[1..]);
-    unsafe {
-        cmd.stdin(Stdio::from_raw_fd_dup(slave_fd))
-            .stdout(Stdio::from_raw_fd_dup(slave_fd));
-        if stderr_tty {
-            cmd.stderr(Stdio::from_raw_fd_dup(slave_fd));
-        } else {
-            cmd.stderr(Stdio::inherit());
-        }
-        cmd.pre_exec(move || {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            if libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(e) => {
-            unsafe {
-                libc::close(slave_fd);
-                libc::close(master_fd);
-            }
-            drop(termios_guard);
-            eprintln!("pssh: spawn {}: {e}", cli.cmd[0]);
-            std::process::exit(127);
-        }
-    };
-    unsafe {
-        libc::close(slave_fd);
-    }
-
-    if !early_input.is_empty() {
-        let _ = write_all_fd(master_fd, &early_input);
-    }
-
     let sigwinch = Arc::new(AtomicBool::new(false));
     let sigterm = Arc::new(AtomicBool::new(false));
     let _ = signal_hook::flag::register(libc::SIGWINCH, Arc::clone(&sigwinch));
     let _ = signal_hook::flag::register(libc::SIGTERM, Arc::clone(&sigterm));
     let _ = signal_hook::flag::register(libc::SIGHUP, Arc::clone(&sigterm));
 
-    let mut buf = [0u8; 4096];
+    let gate = Duration::from_secs(cli.reconnect_gate_secs);
+    let mut eligible = false;
+    let mut delay = 1u64;
     let mut out = Vec::with_capacity(4096);
 
-    loop {
-        if sigterm.load(Ordering::Relaxed) {
-            break;
-        }
-        if sigwinch.swap(false, Ordering::Relaxed) {
-            let (nr, nc) = get_winsize(libc::STDIN_FILENO);
-            set_winsize(master_fd, nr, nc);
-            out.clear();
-            engine.on_resize(nr, nc, Instant::now(), &mut out);
-            if !out.is_empty() {
-                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
+    let exit_status = loop {
+        let mut s = match start_session(&cli) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                drop(termios_guard);
+                eprintln!("{msg}");
+                std::process::exit(code);
             }
-        }
+        };
 
-        let timeout_ms = if engine.has_pending() { 20 } else { 500 };
-        let mut pfds = [
-            libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: master_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-
-        let r = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
-        if r < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-
-        let now = Instant::now();
-
-        if (pfds[0].revents & libc::POLLIN) != 0 {
-            let n = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            let input = &buf[..n as usize];
-            out.clear();
-            engine.on_input(input, now, &mut out);
-            if !out.is_empty() {
-                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
-            }
-            let _ = write_all_fd(master_fd, input);
-        } else if (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-            break;
-        }
-
-        if (pfds[1].revents & libc::POLLIN) != 0 {
-            let n = unsafe {
-                libc::read(
-                    master_fd,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                break;
-            }
-            out.clear();
-            engine.on_output(&buf[..n as usize], now, &mut out);
-            if !out.is_empty() {
-                let _ = write_all_fd(libc::STDOUT_FILENO, &out);
-            }
-        } else if (pfds[1].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
-            break;
-        }
+        let end = run_session(&mut s, &sigwinch, &sigterm, &mut log_file);
+        let uptime = s.started.elapsed();
 
         out.clear();
-        engine.on_tick(Instant::now(), &mut out);
+        s.engine.finish(&mut out);
         if !out.is_empty() {
             let _ = write_all_fd(libc::STDOUT_FILENO, &out);
         }
-        flush_logs(&mut log_file, &mut engine);
-    }
+        flush_logs(&mut log_file, &mut s.engine);
 
-    out.clear();
-    engine.finish(&mut out);
-    if !out.is_empty() {
-        let _ = write_all_fd(libc::STDOUT_FILENO, &out);
-    }
-    flush_logs(&mut log_file, &mut engine);
+        unsafe {
+            libc::close(s.master_fd);
+        }
 
-    unsafe {
-        libc::close(master_fd);
-    }
+        let status = s.child.wait();
+        if let Some(f) = log_file.as_mut() {
+            let srtt = s
+                .engine
+                .srtt_ms()
+                .map(|v| format!("{v:.1}ms"))
+                .unwrap_or_else(|| "none".to_string());
+            let _ = writeln!(
+                f,
+                "[{}] summary predicted={} shown={} confirmed={} resets={:?} srtt={}",
+                ts_ms(),
+                s.engine.stats.keys_predicted,
+                s.engine.stats.keys_shown,
+                s.engine.stats.keys_confirmed,
+                s.engine.stats.resets,
+                srtt
+            );
+        }
+
+        if uptime >= gate {
+            eligible = true;
+            delay = 1;
+        }
+        let code = status.as_ref().ok().and_then(|st| st.code());
+        let dropped = matches!(end, End::ChildGone) && code == Some(255);
+        if !(cli.reconnect && dropped && eligible) {
+            break status;
+        }
+
+        let notice = format!(
+            "\x1b[0m\x1b[?1049l\x1b[?25h\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?2004l\r\npssh: connection lost; reconnecting in {delay}s (Ctrl-C to quit)\r\n"
+        );
+        let _ = write_all_fd(libc::STDOUT_FILENO, notice.as_bytes());
+        if let Some(f) = log_file.as_mut() {
+            let _ = writeln!(f, "[{}] reconnect delay={delay}s", ts_ms());
+        }
+        if !wait_or_quit(Duration::from_secs(delay), &sigterm) {
+            break status;
+        }
+        delay = (delay * 2).min(30);
+    };
+
     drop(termios_guard);
 
-    let status = child.wait();
-    if let Some(f) = log_file.as_mut() {
-        let srtt = engine
-            .srtt_ms()
-            .map(|s| format!("{s:.1}ms"))
-            .unwrap_or_else(|| "none".to_string());
-        let _ = writeln!(
-            f,
-            "[{}] summary predicted={} shown={} confirmed={} resets={:?} srtt={}",
-            ts_ms(),
-            engine.stats.keys_predicted,
-            engine.stats.keys_shown,
-            engine.stats.keys_confirmed,
-            engine.stats.resets,
-            srtt
-        );
-    }
-
-    match status {
+    match exit_status {
         Ok(s) => {
             if let Some(code) = s.code() {
                 std::process::exit(code);

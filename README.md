@@ -82,15 +82,25 @@ Nushell has no `ssh` completion of its own. This forwards to your external compl
 | `word_style` | `"alnum"` \| `"space"` | `"alnum"` | Word-deletion boundary for `Ctrl+W` / `Alt+Backspace` (`alnum` matches zsh's bash word style; `space` matches bash's `Ctrl+W`) |
 | `log` | string path | unset | Append timestamped debug events and a summary on exit (leading `~/` expands to `$HOME`) |
 | `ssh` | string or array of strings | `["ssh"]` | Command to run instead of `ssh` (strings are split on ASCII whitespace) |
-| `kitty_ssh` | string or array of strings | unset | Command to run instead of `ssh` when `KITTY_WINDOW_ID` is set and non-empty |
+| `kitty_ssh` | string, array of strings, or `false` | `kitten ssh` inside kitty | Used instead of `ssh` for interactive sessions when `KITTY_WINDOW_ID` is set; defaults to `kitten ssh` when `kitten` is on `PATH` and `ssh` is unset; `false` disables |
+| `reconnect` | boolean | `false` | Restart an interactive session after a dropped connection (exit status `255`) |
+| `reconnect_gate_secs` | integer | `30` | Minimum uptime (seconds) of a session before reconnects are enabled |
 
 Example `~/.config/pssh/pssh.toml`:
 
 ```toml
-kitty_ssh = "kitten ssh"
+reconnect = true
 ```
 
 If stdin or stdout is not a TTY, or the `ssh` arguments describe a non-interactive invocation (a remote command without `-t`, or flags like `-T`, `-N`, `-O`, `-G`, `-V`, `-f`, `-s`, `-Q`, `-W`, or `-o RequestTTY=no`), `pssh` skips the PTY/prediction loop and `exec`s the plain `ssh` command directly (bypassing `kitty_ssh`). If stderr is redirected (not a TTY), the child inherits stderr directly so `2>file` works.
+
+## Reconnecting
+
+Opt-in and new: with `reconnect = true`, if an interactive session that has been up for at least `reconnect_gate_secs` exits with `ssh`'s connection-error status (`255`), `pssh` prints a notice and re-runs the same command, backing off from `1s` up to `30s`. Press `Ctrl-C` during the wait to quit.
+
+- Failures on the initial connection (before any session lasts `reconnect_gate_secs`) are not retried.
+- `~.` also exits with `255`, so it triggers a reconnect too.
+- Configure `ServerAliveInterval` and `ServerAliveCountMax` in `~/.ssh/config` so `ssh` notices a dead link. `pssh` never modifies `ssh`'s arguments.
 
 ## Known Limitations
 

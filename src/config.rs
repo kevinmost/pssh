@@ -11,6 +11,9 @@ pub struct Settings {
     pub log: Option<PathBuf>,
     pub ssh: Vec<String>,
     pub passthrough_ssh: Vec<String>,
+    pub kitty_auto: bool,
+    pub reconnect: bool,
+    pub reconnect_gate_secs: u64,
 }
 
 impl Default for Settings {
@@ -21,6 +24,9 @@ impl Default for Settings {
             log: None,
             ssh: vec!["ssh".to_string()],
             passthrough_ssh: vec!["ssh".to_string()],
+            kitty_auto: false,
+            reconnect: false,
+            reconnect_gate_secs: 30,
         }
     }
 }
@@ -117,6 +123,7 @@ pub fn parse(text: &str, home: Option<&str>, in_kitty: bool) -> Result<Settings,
     let mut settings = Settings::default();
     let mut ssh_cmd: Option<Vec<String>> = None;
     let mut kitty_ssh_cmd: Option<Vec<String>> = None;
+    let mut kitty_disabled = false;
 
     for (key, val) in &table {
         match key.as_str() {
@@ -124,10 +131,37 @@ pub fn parse(text: &str, home: Option<&str>, in_kitty: bool) -> Result<Settings,
             "word_style" => settings.word_style = parse_word_style(val)?,
             "log" => settings.log = Some(parse_log_path(val, home)?),
             "ssh" => ssh_cmd = Some(parse_command("ssh", val)?),
-            "kitty_ssh" => kitty_ssh_cmd = Some(parse_command("kitty_ssh", val)?),
+            "kitty_ssh" => {
+                if val.as_bool() == Some(false) {
+                    kitty_disabled = true;
+                } else {
+                    kitty_ssh_cmd = Some(parse_command("kitty_ssh", val)?);
+                }
+            }
+            "reconnect" => {
+                settings.reconnect = val.as_bool().ok_or_else(|| {
+                    format!("`reconnect` must be a boolean, got {}", val.type_str())
+                })?;
+            }
+            "reconnect_gate_secs" => {
+                let n = val.as_integer().ok_or_else(|| {
+                    format!(
+                        "`reconnect_gate_secs` must be a non-negative integer, got {}",
+                        val.type_str()
+                    )
+                })?;
+                if n < 0 {
+                    return Err(format!(
+                        "`reconnect_gate_secs` must be a non-negative integer, got {n}"
+                    ));
+                }
+                settings.reconnect_gate_secs = n as u64;
+            }
             _ => return Err(format!("unknown key `{key}`")),
         }
     }
+
+    settings.kitty_auto = in_kitty && !kitty_disabled && kitty_ssh_cmd.is_none() && ssh_cmd.is_none();
 
     if let Some(cmd) = &ssh_cmd {
         settings.passthrough_ssh = cmd.clone();
@@ -147,7 +181,7 @@ pub fn parse(text: &str, home: Option<&str>, in_kitty: bool) -> Result<Settings,
 pub fn load(path: &Path, home: Option<&str>, in_kitty: bool) -> Result<Settings, String> {
     let text = match fs::read_to_string(path) {
         Ok(t) => t,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Settings::default()),
+        Err(e) if e.kind() == ErrorKind::NotFound => return parse("", home, in_kitty),
         Err(e) => return Err(format!("pssh: {}: {e}", path.display())),
     };
     parse(&text, home, in_kitty).map_err(|e| format!("pssh: {}: {e}", path.display()))

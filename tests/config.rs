@@ -162,3 +162,43 @@ fn interactive_ssh_detection() {
         );
     }
 }
+
+#[test]
+fn kitty_auto_detection() {
+    let s = parse("", None, true).unwrap();
+    assert!(s.kitty_auto);
+    assert_eq!(s.ssh, vec!["ssh"]);
+
+    assert!(!parse("", None, false).unwrap().kitty_auto);
+    assert!(!parse(r#"ssh = "x""#, None, true).unwrap().kitty_auto);
+
+    let k = parse(r#"kitty_ssh = "k""#, None, true).unwrap();
+    assert!(!k.kitty_auto);
+    assert_eq!(k.ssh, vec!["k"]);
+
+    let off = parse("kitty_ssh = false", None, true).unwrap();
+    assert!(!off.kitty_auto);
+    assert_eq!(off.ssh, vec!["ssh"]);
+
+    let off_with_ssh = parse("ssh = \"x\"\nkitty_ssh = false", None, true).unwrap();
+    assert!(!off_with_ssh.kitty_auto);
+    assert_eq!(off_with_ssh.ssh, vec!["x"]);
+}
+
+#[test]
+fn reconnect_settings() {
+    let d = parse("", None, false).unwrap();
+    assert!(!d.reconnect);
+    assert_eq!(d.reconnect_gate_secs, 30);
+
+    let s = parse("reconnect = true\nreconnect_gate_secs = 5", None, false).unwrap();
+    assert!(s.reconnect);
+    assert_eq!(s.reconnect_gate_secs, 5);
+
+    assert!(parse(r#"reconnect = "yes""#, None, false)
+        .unwrap_err()
+        .contains("`reconnect` must be a boolean"));
+    assert!(parse("reconnect_gate_secs = -1", None, false)
+        .unwrap_err()
+        .contains("`reconnect_gate_secs` must be a non-negative integer"));
+}

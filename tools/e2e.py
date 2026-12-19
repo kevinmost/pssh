@@ -412,6 +412,111 @@ def t16():
         assert pat.match(lines2[0]), f"line0={lines2[0]!r}"
 
 
+def t17():
+    with tempfile.TemporaryDirectory() as bindir:
+        _write_stub(bindir, "kitten", '#!/bin/sh\necho "KITTEN: $*"\n')
+        _write_stub(bindir, "ssh", '#!/bin/sh\necho "PLAIN: $*"\n')
+        env_extra = {
+            "PATH": f"{bindir}:{os.environ.get('PATH', '')}",
+            "KITTY_WINDOW_ID": "42",
+        }
+
+        cap1 = bytearray()
+        rc1 = run_in_pty(
+            ["-t", "host"],
+            lambda m, r: cap1.extend(r(1.0)),
+            config_toml=None,
+            env_extra=env_extra,
+        )
+        assert rc1 == 0, f"rc1={rc1}"
+        assert b"KITTEN: ssh -t host" in cap1, f"cap1={bytes(cap1)!r}"
+
+        cap2 = bytearray()
+        rc2 = run_in_pty(
+            ["-t", "host"],
+            lambda m, r: cap2.extend(r(1.0)),
+            config_toml="kitty_ssh = false\n",
+            env_extra=env_extra,
+        )
+        assert rc2 == 0, f"rc2={rc2}"
+        assert b"PLAIN: -t host" in cap2, f"cap2={bytes(cap2)!r}"
+
+        cap3 = bytearray()
+        rc3 = run_in_pty(
+            ["host", "cmd"],
+            lambda m, r: cap3.extend(r(1.0)),
+            config_toml=None,
+            env_extra=env_extra,
+        )
+        assert rc3 == 0, f"rc3={rc3}"
+        assert b"PLAIN: host cmd" in cap3, f"cap3={bytes(cap3)!r}"
+
+
+def t18():
+    with tempfile.TemporaryDirectory() as tmp:
+        counter = os.path.join(tmp, "count")
+        stub = os.path.join(tmp, "ssh-once")
+        _write_stub(
+            tmp,
+            "ssh-once",
+            f'#!/bin/sh\nif [ ! -f "{counter}" ]; then\n  echo 1 > "{counter}"\n  echo RUN1\n  exit 255\nfi\necho RUN2\nexit 0\n',
+        )
+
+        # reconnect = true, gate = 0 -> reconnects and exits 0
+        cap1 = bytearray()
+        rc1 = run_in_pty(
+            ["host"],
+            lambda m, r: cap1.extend(r(3.0)),
+            config_toml=f'ssh = "{stub}"\nreconnect = true\nreconnect_gate_secs = 0\n',
+        )
+        assert rc1 == 0, f"rc1={rc1} cap1={bytes(cap1)!r}"
+        assert b"RUN1" in cap1 and b"reconnecting" in cap1 and b"RUN2" in cap1, (
+            f"cap1={bytes(cap1)!r}"
+        )
+
+        # reconnect omitted -> no retry, rc 255
+        if os.path.exists(counter):
+            os.remove(counter)
+        cap2 = bytearray()
+        rc2 = run_in_pty(
+            ["host"],
+            lambda m, r: cap2.extend(r(1.0)),
+            config_toml=f'ssh = "{stub}"\n',
+        )
+        assert rc2 == 255, f"rc2={rc2}"
+        assert b"RUN2" not in cap2, f"cap2={bytes(cap2)!r}"
+
+        # reconnect = true, default gate (30) -> first session too short, rc 255
+        if os.path.exists(counter):
+            os.remove(counter)
+        cap3 = bytearray()
+        rc3 = run_in_pty(
+            ["host"],
+            lambda m, r: cap3.extend(r(1.0)),
+            config_toml=f'ssh = "{stub}"\nreconnect = true\n',
+        )
+        assert rc3 == 255, f"rc3={rc3}"
+        assert b"RUN2" not in cap3, f"cap3={bytes(cap3)!r}"
+
+        # Ctrl-C during reconnect wait exits promptly with 255
+        _write_stub(tmp, "ssh-255", "#!/bin/sh\nexit 255\n")
+        stub_255 = os.path.join(tmp, "ssh-255")
+        cap4 = bytearray()
+
+        def ctrl_c(m, r):
+            cap4.extend(r(1.5, stop_on=b"reconnecting"))
+            assert b"reconnecting" in cap4, f"cap4={bytes(cap4)!r}"
+            os.write(m, b"\x03")
+            cap4.extend(r(0.5))
+
+        rc4 = run_in_pty(
+            ["host"],
+            ctrl_c,
+            config_toml=f'ssh = "{stub_255}"\nreconnect = true\nreconnect_gate_secs = 0\n',
+        )
+        assert rc4 == 255, f"rc4={rc4}"
+
+
 def main():
     tests = [
         ("T1", t1),
@@ -430,6 +535,8 @@ def main():
         ("T14", t14),
         ("T15", t15),
         ("T16", t16),
+        ("T17", t17),
+        ("T18", t18),
     ]
     failed = 0
     for name, fn in tests:
